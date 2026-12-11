@@ -547,6 +547,40 @@ async function dragPlot(frac)
 	return {...r, moved, share: litShare()};
 }
 
+/* Pop the plot out over the page and back, by its button both ways.
+ * Each is a new renderer at the new size and a fetch of the window on
+ * screen, which must not move.  The return goes through history.back(),
+ * so it is waited for by its popstate; QuickPlot's own listener, added
+ * first, has queued the work by the time ours runs. */
+async function popPlot()
+{
+	const wrap = document.querySelector('#plot .qp');
+	const btn = wrap.querySelector('.qp-pop');
+	const cv = wrap.querySelector('.qp-canvas');
+	if(btn.hidden) throw new Error('no Pop out button on a painted plot');
+	const range = plot.range, h0 = cv.height;
+
+	btn.click();
+	const r = await plot.done;
+	if(!wrap.classList.contains('qp-out')) throw new Error('Pop out left the plot in the page');
+	if(r.state !== 'done' || r.kind !== 'spectrogram') throw new Error(`popped out ${r.state}, ${r.kind}: ${r.message}`);
+	const h1 = cv.height, share = litShare();
+	if(h1 <= h0) throw new Error(`popped out canvas ${h1} px high, ${h0} in the page`);
+	const bot = cv.getBoundingClientRect().bottom;
+	if(bot > innerHeight + 1) throw new Error(`popped out canvas ends at ${bot}, viewport ${innerHeight}`);
+
+	const back = new Promise(res => addEventListener('popstate', res, {once: true}));
+	btn.click();
+	await back;
+	const s = await plot.done;
+	if(wrap.classList.contains('qp-out')) throw new Error('Return left the plot popped out');
+	if(s.state !== 'done') throw new Error(`returned ${s.state}: ${s.message}`);
+	if(cv.height !== h0) throw new Error(`returned canvas ${cv.height} px high, ${h0} before`);
+	const now = plot.range;
+	if(now.t0 !== range.t0 || now.t1 !== range.t1) throw new Error('pop out moved the time range');
+	return {h0, h1, share};
+}
+
 /* Offline: test/catalog/local/plot.json, whose one source is the 2018
  * Voyager SA node answered by das2C's ex04 example stream.  2018 nodes
  * spell the time range coords.time.minimum, so this also covers reading
@@ -572,6 +606,9 @@ async function checkPlot()
 	const p = await dragPlot(0.25);
 	if(p.share < r.share * 0.5) throw new Error(`after the pan ${(100 * p.share).toFixed(1)}% lit`);
 
+	const o = await popPlot();
+	if(o.share < p.share * 0.5) throw new Error(`popped out ${(100 * o.share).toFixed(1)}% lit`);
+
 	/* Stop before the first byte: the run must say so, not fail */
 	r.draw.click();
 	document.querySelector('#plot .qp-stop').click();
@@ -581,7 +618,8 @@ async function checkPlot()
 
 	return `plot: ${kMin} read back, ${r.bytes} bytes painted as a ${r.kind}, `
 		+ `${(100 * r.share).toFixed(0)}% lit, panned ${p.moved.toFixed(2)} with `
-		+ `${(100 * p.share).toFixed(0)}% lit, Stop honored`;
+		+ `${(100 * p.share).toFixed(0)}% lit, popped out ${o.h0} to ${o.h1} px high `
+		+ `with ${(100 * o.share).toFixed(0)}% lit and back, Stop honored`;
 }
 
 /* ************************************************************************ */

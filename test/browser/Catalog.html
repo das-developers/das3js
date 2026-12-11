@@ -76,6 +76,28 @@
 	}
 	.qp-err { border-color: var(--err); color: var(--err); }
 	.qp-stop { border-color: var(--err); color: var(--err); }
+	.qp-btns { display: flex; gap: 0.5em; flex: none; }
+
+	/* Popped out: the plot covers the viewport, the holder takes the
+	 * height the header and footer leave, and QuickPlot sizes the canvas
+	 * to it.  flex-shrink 0 keeps the holder at the canvas size when a
+	 * message turns up below later; the overlay scrolls instead.  The
+	 * page under it is kept from scrolling while it is up. */
+	.qp.qp-out {
+		position: fixed;
+		inset: 0;
+		z-index: 100;
+		display: flex;
+		flex-direction: column;
+		background: var(--bg);
+		padding: 0.5em 0.8em;
+		overflow: auto;
+		--qp-ink: var(--muted);
+		--qp-line: var(--line);
+	}
+	.qp-out .qp-holder { flex: 1 0 auto; }
+	.qp-out .qp-range { margin-bottom: 0.3em; }
+	body:has(.qp-out) { overflow: hidden; }
 
 	#info h3 { margin: 0.2em 0 0.4em; font-size: 1.15em; color: var(--text); }
 	#info dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.2em 0.8em; margin: 0.6em 0; }

@@ -21,6 +21,16 @@
  * remembers which span it holds complete, so a gap fetch that was stopped
  * is asked for again on the next pan.
  *
+ * Pop out: the header's button (or Esc, or the browser's Back) lifts the
+ * plot into an overlay over the whole viewport and returns it.  The
+ * page's CSS does the lifting, see .qp-out in Catalog.html; this file
+ * only sizes the picture to fit.  DasRender's size is fixed when it is
+ * made, so each change of size (pop out, return, a phone rotating while
+ * out) is a new renderer and a fetch of the whole window on screen.  A
+ * new renderer autoranges afresh: the color scale may shift, which a pan
+ * never does.  Spectrogram frequencies come from the stream's bins, so
+ * the vertical axis holds.
+ *
  * Usage:
  *
  *   const qp = new QuickPlot(das, someDiv);    // shown on the first start()
@@ -40,11 +50,22 @@ const M = {l: 66, r: 14, t: 10, b: 40};
 /* Data area shape, the desktop tools' 800:232 */
 const ASPECT = 232 / 800;
 
+/* Data area limits in device pixels.  The renderer keeps 12 bytes a
+ * pixel in the wasm heap, plus 4 more in the ImageData copied out, so a
+ * popped out 4K screen would otherwise ask for ~130 MB.  2400 x 1600 is
+ * ~60 MB. */
+const MAX_DW = 2400, MAX_DH = 1600;
+
 /* Frame period while downloading.  Painting happens inside feed(); a
  * frame only copies pixels out, so 15 Hz is plenty. */
 const FRAME_MS = 66;
 
 const NTICK = 10;   /* intervals, so NTICK + 1 tick marks */
+
+/* Axis text scale when popped out.  The labels are sized in CSS pixels
+ * and so stay small on a big screen; the margins, ticks and gaps scale
+ * with them so nothing clips. */
+const POP_TEXT = 2;
 
 function el(tag, props = {}, ...kids)
 {
@@ -107,6 +128,7 @@ export class QuickPlot {
 	#ctl = null;    /* AbortController of the fetch in progress */
 	#run = null;    /* promise of the latest queued job, see #queue() */
 	#seq = 0;       /* bumped by every job and by stop(), see #queue() */
+	#sized = 0;     /* timer that settles a burst of resize events */
 
 	/** Called with true when a fetch starts and false when it ends */
 	onchange = null;
@@ -115,6 +137,29 @@ export class QuickPlot {
 	{
 		this.#das = das;
 		this.#box = box;
+
+		/* Page wide listeners, live for the page's life (a QuickPlot is
+		 * never torn down), each acting only while the plot is popped out */
+		document.addEventListener('keydown', e => {
+			if(e.key === 'Escape' && this.#v?.out) this.#leave();
+		});
+		/* Back returns from the pop out: it pushed an entry, see #popOut() */
+		window.addEventListener('popstate', e => {
+			const v = this.#v;
+			if(v?.out && !e.state?.qpOut) this.#popOut(v, false);
+		});
+		/* A phone rotating, or a desktop window resized.  Phones also fire
+		 * resize as the address bar slides in and out, a few percent of
+		 * the height; refetching for that would be a waste. */
+		window.addEventListener('resize', () => {
+			clearTimeout(this.#sized);
+			this.#sized = setTimeout(() => {
+				const v = this.#v;
+				if(!v?.out || !v.g) return;
+				if(innerWidth === v.g.vw && Math.abs(innerHeight - v.g.vh) < 0.1 * v.g.vh) return;
+				this.#reframe(v);
+			}, 250);
+		});
 	}
 
 	get running(){ return this.#ctl !== null; }
@@ -207,17 +252,23 @@ export class QuickPlot {
 		/* Stop sits in the header, upper right, and only while fetching */
 		const stop = el('button', {type: 'button', className: 'qp-stop'}, 'Stop');
 		stop.addEventListener('click', () => this.stop());
+		/* Pop out sits rightmost so it doesn't jump as Stop comes and goes;
+		 * shown once there is a picture to enlarge, see #open() */
+		const pop = el('button', {type: 'button', className: 'qp-pop', hidden: true}, 'Pop out');
 		const range = el('p', {className: 'qp-range'});
 		const head = el('div', {className: 'qp-head'},
 			el('div', {}, el('h3', {className: 'qp-title'}, title || 'Quick look'), range),
-			stop);
-		const wrap = el('div', {className: 'qp'}, head, canvas, status, caption);
+			el('div', {className: 'qp-btns'}, stop, pop));
+		/* The holder is what the pop out stretches to fill the viewport;
+		 * #layout() measures it, then sizes the canvas to match */
+		const holder = el('div', {className: 'qp-holder'}, canvas);
+		const wrap = el('div', {className: 'qp'}, head, holder, status, caption);
 		this.#box.replaceChildren(wrap);
 		this.#box.hidden = false;
 		this.#box.scrollIntoView({block: 'nearest', behavior: 'smooth'});
 
-		return {
-			src, wrap, canvas, status, caption, stop, range,
+		const v = {
+			src, wrap, holder, canvas, status, caption, stop, pop, range,
 			ctx: null, g: null, ren: null,
 			x: null,         /* time on screen, epoch ms {t0, t1} */
 			cover: null,     /* the span painted complete, [c0, c1] ms */
@@ -226,13 +277,86 @@ export class QuickPlot {
 			drag: null,      /* the drag in progress, see #grab() */
 			held: 0,         /* pans released but not yet applied */
 			last: 0,         /* time of the last frame */
+			out: false,      /* popped out over the page */
 		};
+		pop.addEventListener('click', () => {
+			if(v.out) this.#leave(); else this.#popOut(v, true);
+		});
+		return v;
+	}
+
+	/* Lift the plot over the page, or put it back, and size the picture
+	 * to its new box.  Popping out pushes a history entry so a phone's
+	 * Back gesture returns to the page instead of leaving it; returning
+	 * by any other way goes through #leave(), which pops that entry. */
+	#popOut(v, on)
+	{
+		if(v.out === on) return;
+		v.out = on;
+		v.wrap.classList.toggle('qp-out', on);
+		v.pop.textContent = on ? 'Return' : 'Pop out';
+		if(on) history.pushState({qpOut: true}, '');
+		else this.#box.scrollIntoView({block: 'nearest'});
+		this.#reframe(v);
+	}
+
+	/* Return from the pop out the way Back would.  history.back() is
+	 * asynchronous: the popstate listener does the work when it lands. */
+	#leave()
+	{
+		if(history.state?.qpOut) history.back();
+		else if(this.#v) this.#popOut(this.#v, false);
+	}
+
+	/* A new renderer sized to the plot's box, and the whole window on
+	 * screen fetched into it.  Queued like a pan: the fetch it replaces has
+	 * freed its reader, which points into the old renderer, before the old
+	 * renderer is freed here. */
+	#reframe(v)
+	{
+		return this.#queue(seq => {
+			if(this.#v !== v || !v.x) return STOPPED;
+			v.drag = null;   /* a drag caught mid way is dropped, not applied */
+			for(const m of v.wrap.querySelectorAll('.qp-msg')) m.remove();
+			v.canvas.hidden = false;
+			let url;
+			try{
+				if(v.ren){ v.ren.free(); v.ren = null; }
+				v.g = this.#layout(v);
+				v.ren = this.#das.newRender(v.g.dw, v.g.dh);
+				v.ren.setX(isoMs(v.x.t0), isoMs(v.x.t1));
+				url = this.#url(v, v.x.t0, v.x.t1);
+			}
+			catch(e){
+				this.#say(v, e.message, true);
+				return {state: 'failed', kind: 'none', bytes: 0, message: e.message};
+			}
+			v.cover = null;
+
+			/* Resizing the canvas blanked it; frame the empty picture now, the
+			 * fetch paints into it */
+			const {ctx, g} = v;
+			ctx.fillStyle = '#000';
+			ctx.fillRect(g.dl, g.dt, g.dw, g.dh);
+			this.#axes(ctx, g, v.x, v.ren.axis(false));
+			if(seq !== this.#seq) return STOPPED;   /* toggled again, or Stop */
+			return this.#fetch(v, url, v.x.t0, v.x.t1, false);
+		});
+	}
+
+	/* The request URL for ms a to b: the original request with its time
+	 * range replaced */
+	#url(v, a, b)
+	{
+		const res = v.src.check({...v.base, [v.kMin]: isoMs(a), [v.kMax]: isoMs(b)});
+		if(!res.ok) throw new DasError(`can't request ${isoMs(a)} to ${isoMs(b)}`);
+		return res.url;
 	}
 
 	/* Rounded box under the plot for what the server or das2C said */
 	#say(v, text, isErr)
 	{
-		v.canvas.after(el('p', {className: isErr ? 'qp-msg qp-err' : 'qp-msg'}, text));
+		v.holder.after(el('p', {className: isErr ? 'qp-msg qp-err' : 'qp-msg'}, text));
 	}
 
 	/* Check the request, set up the renderer and axes, and fetch */
@@ -264,7 +388,7 @@ export class QuickPlot {
 
 			v.x = this.#timeAxis(beg, end);
 			v.range.textContent = `${beg} to ${end} UTC`;
-			v.g = this.#layout(v.wrap, v.canvas);
+			v.g = this.#layout(v);
 			v.ctx = v.canvas.getContext('2d');
 			v.ren = this.#das.newRender(v.g.dw, v.g.dh);
 			v.ren.setX(beg, end);
@@ -282,6 +406,7 @@ export class QuickPlot {
 		ctx.fillRect(g.dl, g.dt, g.dw, g.dh);
 		this.#axes(ctx, g, v.x, v.ren.axis(false));
 		this.#grab(v);
+		v.pop.hidden = false;
 		return this.#fetch(v, url, v.x.t0, v.x.t1, false);
 	}
 
@@ -373,12 +498,15 @@ export class QuickPlot {
 	 * page's scrolling and gives sideways ones to us. */
 	#grab(v)
 	{
-		const {canvas, ctx, g} = v;
+		/* v.g is read at each event, not captured here: a pop out replaces
+		 * it with the new size */
+		const {canvas, ctx} = v;
 		canvas.style.cursor = 'grab';
 		canvas.style.touchAction = 'pan-y';
 
 		canvas.addEventListener('pointerdown', e => {
-			if(e.button !== 0 || this.#v !== v) return;
+			if(e.button !== 0 || this.#v !== v || !v.ren) return;
+			const g = v.g;
 			const r = canvas.getBoundingClientRect();
 			const px = e.clientX - r.left, py = e.clientY - r.top;
 			const L = g.dl / g.s, T = g.dt / g.s;
@@ -394,6 +522,7 @@ export class QuickPlot {
 		canvas.addEventListener('pointermove', e => {
 			const dr = v.drag;
 			if(!dr) return;
+			const g = v.g;
 			const n = Math.round((e.clientX - dr.x0) * g.s);   /* device px */
 			if(n === dr.n) return;
 			dr.n = n;
@@ -460,11 +589,7 @@ export class QuickPlot {
 			for(const [a, b] of gaps){
 				if(seq !== this.#seq) return {...r, state: 'stopped'};
 				let url;
-				try{
-					const res = v.src.check({...v.base, [v.kMin]: isoMs(a), [v.kMax]: isoMs(b)});
-					if(!res.ok) throw new DasError(`can't request ${isoMs(a)} to ${isoMs(b)}`);
-					url = res.url;
-				}
+				try{ url = this.#url(v, a, b); }
 				catch(e){
 					this.#say(v, e.message, true);
 					return {state: 'failed', kind: v.ren.kind, bytes: 0, message: e.message};
@@ -477,21 +602,43 @@ export class QuickPlot {
 	}
 
 	/* Size the canvas to its box in device pixels, so a big screen gets
-	 * detail rather than a stretched picture.  Returns the geometry in
-	 * device pixels: data area offset (dl, dt) and size (dw, dh), and
-	 * the scale (s) for drawing in CSS pixels. */
-	#layout(wrap, canvas)
+	 * detail rather than a stretched picture.  In the page the data area
+	 * keeps the desktop shape; popped out it fills the height the header
+	 * and footer leave.  Returns the geometry in device pixels: data area
+	 * offset (dl, dt) and size (dw, dh), the scale (s) for drawing in CSS
+	 * pixels, the axis text scale (k), and the viewport it was made for
+	 * (vw, vh). */
+	#layout(v)
 	{
+		const {holder, canvas} = v;
 		const s = window.devicePixelRatio || 1;
-		const cssW = Math.max(320, wrap.clientWidth || 640);
-		const dw = Math.min(2400, Math.round((cssW - M.l - M.r) * s));
-		const dh = Math.round(dw * ASPECT);
-		canvas.width = Math.round(cssW * s);
-		canvas.height = dh + Math.round((M.t + M.b) * s);
-		canvas.style.width = `${cssW}px`;
-		canvas.style.height = `${canvas.height / s}px`;
-		return {s, dl: Math.round(M.l * s), dt: Math.round(M.t * s), dw, dh,
-			w: cssW, h: canvas.height / s};
+
+		/* Measure the holder without the canvas in it: popped out it is a
+		 * flex item grown to the free height (.qp-out in the page CSS), and
+		 * the old canvas would hold it open at the old size */
+		canvas.style.display = 'none';
+		const boxW = holder.clientWidth, boxH = holder.clientHeight;
+		canvas.style.display = '';
+
+		const k = v.out ? POP_TEXT : 1;
+		const m = {l: M.l * k, r: M.r * k, t: M.t * k, b: M.b * k};
+		const cssW = Math.max(320, boxW || 640);
+		const dw = Math.min(MAX_DW, Math.round((cssW - m.l - m.r) * s));
+		let dh = Math.round(dw * ASPECT);
+		/* floor: the header can eat most of a landscape phone; 16 px is the
+		 * renderer's minimum, 64 CSS px is about the least worth looking at */
+		if(v.out)
+			dh = Math.min(MAX_DH, Math.max(Math.round(64 * s), Math.floor((boxH - m.t - m.b) * s)));
+
+		/* Built out from the data area, so a capped width leaves the canvas
+		 * narrower than its box rather than blank on the right */
+		const dl = Math.round(m.l * s), dt = Math.round(m.t * s);
+		canvas.width = dl + dw + Math.round(m.r * s);
+		canvas.height = dt + dh + Math.round(m.b * s);
+		const w = canvas.width / s, h = canvas.height / s;
+		canvas.style.width = `${w}px`;
+		canvas.style.height = `${h}px`;
+		return {s, k, dl, dt, dw, dh, w, h, vw: innerWidth, vh: innerHeight};
 	}
 
 	/* The time axis as epoch milliseconds.  das2C reads the text, so any
@@ -520,6 +667,7 @@ export class QuickPlot {
 		ctx.save();
 		ctx.setTransform(g.s, 0, 0, g.s, 0, 0);   /* draw in CSS pixels */
 		const L = g.dl / g.s, T = g.dt / g.s, W = g.dw / g.s, H = g.dh / g.s;
+		const k = g.k;
 		ctx.clearRect(0, 0, g.w, T);
 		ctx.clearRect(0, 0, L, g.h);
 		ctx.clearRect(L + W, 0, g.w - L - W, g.h);
@@ -528,7 +676,7 @@ export class QuickPlot {
 		ctx.strokeStyle = line;
 		ctx.fillStyle = ink;
 		ctx.lineWidth = 1;
-		ctx.font = '11px system-ui, sans-serif';
+		ctx.font = `${11 * k}px system-ui, sans-serif`;
 		ctx.strokeRect(L - 0.5, T - 0.5, W + 1, H + 1);
 
 		/* Time: labels on the even ticks.  Within two days, clock time with
@@ -540,7 +688,7 @@ export class QuickPlot {
 			const px = L + W * i / NTICK;
 			ctx.beginPath();
 			ctx.moveTo(px, T + H);
-			ctx.lineTo(px, T + H + 5);
+			ctx.lineTo(px, T + H + 5 * k);
 			ctx.stroke();
 			if(i % 2) continue;
 			const iso = new Date(x.t0 + span * i / NTICK).toISOString();
@@ -553,8 +701,8 @@ export class QuickPlot {
 			else top = day;
 			lastDay = day;
 			ctx.textAlign = (i === 0) ? 'left' : (i === NTICK) ? 'right' : 'center';
-			ctx.fillText(top, px, T + H + 8);
-			if(bot) ctx.fillText(bot, px, T + H + 22);
+			ctx.fillText(top, px, T + H + 8 * k);
+			if(bot) ctx.fillText(bot, px, T + H + 22 * k);
 		}
 
 		/* Vertical: the renderer's range, once known */
@@ -566,16 +714,16 @@ export class QuickPlot {
 		for(let i = 0; i <= NTICK; ++i){
 			const py = T + H - H * i / NTICK;
 			ctx.beginPath();
-			ctx.moveTo(L - 5, py);
+			ctx.moveTo(L - 5 * k, py);
 			ctx.lineTo(L, py);
 			ctx.stroke();
 			if(!known || (i % 2)) continue;
 			const f = lo + (hi - lo) * i / NTICK;
-			ctx.fillText(fmtVal(y.log ? 10 ** f : f), L - 8, py);
+			ctx.fillText(fmtVal(y.log ? 10 ** f : f), L - 8 * k, py);
 		}
 		if(known && y.units){
 			ctx.save();
-			ctx.translate(10, T + H / 2);
+			ctx.translate(10 * k, T + H / 2);
 			ctx.rotate(-Math.PI / 2);
 			ctx.textAlign = 'center';
 			ctx.fillText(plainUnits(y.units), 0, 0);
