@@ -181,8 +181,13 @@ export class DasRuntime {
 			newRen:        f('new_DasRender', N, [N, N]),
 			renSetX:       f('DasRender_setX', N, [N, S, S]),
 			renPan:        f('DasRender_pan', N, [N, N]),
+			renSetFill:    f('DasRender_setFill', N, [N, N]),
+			renReframe:    f('DasRender_reframe', N, [N, N, N, S, S]),
 			renAttach:     f('DasRender_attach', N, [N, N]),
 			renKind:       w('DasRender_kind', N, [N]),
+			renYSpacing:   w('DasRender_ySpacing', N, [N]),
+			renYGuessed:   w('DasRender_yGuessed', N, [N]),
+			renZGuessed:   w('DasRender_zGuessed', N, [N]),
 			renColorize:   w('DasRender_colorize', N, [N]),
 			renDirty:      w('DasRender_dirty', N, [N]),
 			renPaintMs:    w('DasRender_paintMs', N, [N]),
@@ -625,6 +630,9 @@ const RENDER_KINDS = ['unusable', 'none', 'spectrogram', 'density'];
  * The order at the end matters: the C reader keeps a pointer to the C
  * renderer, so the renderer must outlive the reader's last feed.
  */
+/* DasRender.ySpacing values, indexed by the C constants */
+const Y_SPACINGS = ['unknown', 'linear', 'log'];
+
 export class DasRender {
 	#d;
 	#p;
@@ -666,6 +674,29 @@ export class DasRender {
 			throw new DasError(this.#d.lastError());
 	}
 
+	/** Start over on a new time range (ISO 8601 strings) and size, keeping
+	 * the vertical and color scales: for zooming and resizing.  The grid
+	 * is cleared and the scales are locked from here on, as after a pan.
+	 * Only after the previous reader is freed.  See render.h. */
+	reframe(width, height, beg, end)
+	{
+		if(this.#d._c().renReframe(this.#p, width, height, String(beg), String(end)) !== 0)
+			throw new DasError(this.#d.lastError());
+		/* imageData() sizes its heap view from these */
+		this.#w = width;
+		this.#h = height;
+	}
+
+	/** Fill gaps between painted spectrogram columns, up to cols pixels
+	 * each way, in the image only; 0 turns it off.  For the jail bars a
+	 * zoomed in or wide plot shows when records are further apart than a
+	 * column.  Wider gaps keep a black middle.  See render.h. */
+	setFill(cols)
+	{
+		if(this.#d._c().renSetFill(this.#p, Math.round(cols)) !== 0)
+			throw new DasError(this.#d.lastError());
+	}
+
 	/** Paint whatever this reader parses from now on */
 	attach(reader)
 	{
@@ -676,6 +707,20 @@ export class DasRender {
 	/** 'none' until the first dataset header, then 'spectrogram' or
 	 * 'density', or 'unusable' (see note) */
 	get kind(){ return RENDER_KINDS[this.#d._c().renKind(this.#p) + 1]; }
+
+	/** What a spectrogram's y bins look like: 'log', 'linear' or
+	 * 'unknown'.  A stream that marks its y scale keeps it, so compare
+	 * with axis(false).log to spot a mis-marking; one that marks nothing
+	 * gets this scale, see yGuessed. */
+	get ySpacing(){ return Y_SPACINGS[this.#d._c().renYSpacing(this.#p)] ?? 'unknown'; }
+
+	/** True if the y axis is log only because the stream marks no scale
+	 * and its bins look log.  See render.h. */
+	get yGuessed(){ return this.#d._c().renYGuessed(this.#p) !== 0; }
+
+	/** True if the color axis is log only because the stream marks no
+	 * scale and its values span decades.  See render.h. */
+	get zGuessed(){ return this.#d._c().renZGuessed(this.#p) !== 0; }
 
 	/** True if something was painted since the last imageData() call */
 	get dirty(){ return this.#d._c().renDirty(this.#p) !== 0; }

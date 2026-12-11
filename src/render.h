@@ -57,7 +57,10 @@
  *     is repainted.
  *   - Log or linear per axis from the dimension's "scaleType" property,
  *     else the stream's "<axis>ScaleType" (das3 streams keep it there;
- *     the das2 upconverter moves it onto the dimension).
+ *     the das2 upconverter moves it onto the dimension).  A spectrogram
+ *     y axis that neither marks follows its bins' spacing, and a color
+ *     axis its values' range, see DasRender_yGuessed() and
+ *     DasRender_zGuessed().
  *
  * Fill values and NaN are never painted and never count toward range
  * decisions; neither do values <= 0 on a log axis.
@@ -90,6 +93,11 @@ extern "C" {
 #define DASRENDER_DENSITY  2   /**< Sample counts over time and value */
 #define DASRENDER_UNUSABLE -1  /**< First dataset can't be painted, see
                                     DasRender_note() */
+
+/** Y bin spacings reported by DasRender_ySpacing() */
+#define DASRENDER_SPACING_UNKNOWN 0   /**< Not a spectrogram, or can't tell */
+#define DASRENDER_SPACING_LINEAR  1   /**< Bins step evenly in linear */
+#define DASRENDER_SPACING_LOG     2   /**< Bins step evenly in log, or span decades */
 
 /** Paints an RGBA raster from datasets as they arrive.
  * @class DasRender
@@ -142,6 +150,33 @@ DAS_WASM_API int DasRender_setX(DasRender* pThis, const char* sBeg, const char* 
  */
 DAS_WASM_API int DasRender_pan(DasRender* pThis, int nPx);
 
+/** Start over on a new time range, and optionally a new size, keeping
+ * the scales.
+ *
+ * For zooming, and for resizing a plot: the grid is cleared, the image
+ * is nWidth x nHeight, and the time range is the one given.  What the
+ * earlier streams decided stays, as after DasRender_pan(): the picture
+ * kind, the dimensions a later stream must match, the vertical and color
+ * ranges and log flags, the color map and the gap fill.  The ranges are
+ * locked from here on, so a zoomed picture shares the scale of the one
+ * it came from.  A renderer that has seen no dataset header yet has
+ * nothing to keep, and simply starts over on the new range.
+ *
+ * Fetch the new range and DasRender_attach() its reader as usual.  The
+ * same rule as DasRender_pan(): only after the attached reader is freed.
+ * Unlike setX, allowed after data and after a pan.
+ *
+ * @param nWidth  Image width in pixels, 16 to 8192
+ * @param nHeight Image height in pixels, 16 to 8192
+ * @param sBeg Start time, any form das2C parses
+ * @param sEnd End time, exclusive
+ * @returns 0 or a positive error code; on an error nothing changed
+ * @memberof DasRender
+ */
+DAS_WASM_API int DasRender_reframe(
+	DasRender* pThis, int nWidth, int nHeight, const char* sBeg, const char* sEnd
+);
+
 /** Replace the color map.
  *
  * Built in default: sampled from the color bar of the das2 desktop
@@ -154,6 +189,31 @@ DAS_WASM_API int DasRender_pan(DasRender* pThis, int nPx);
  * @memberof DasRender
  */
 DAS_WASM_API int DasRender_setMap(DasRender* pThis, const uint8_t* pRgba);
+
+/** Fill the gaps between painted columns of a spectrogram image.
+ *
+ * A record paints one column.  When records are further apart than a
+ * column, as on a zoomed in or popped out plot, the picture is striped
+ * ("jail bars").  With a fill, DasRender_colorize() copies each painted
+ * pixel sideways into the empty pixels of its row, up to nCols away.  The
+ * nearer painted pixel wins; on an odd gap the middle pixel goes to the
+ * left one.  A gap wider than 2 * nCols keeps a black middle, so real
+ * holes in the data still show, and a deep zoom still shows bars.
+ *
+ * Display only: the grid is untouched, so later data, pans and the
+ * range logic see only what was painted, and changing or removing the
+ * fill is exact.  Density pictures are never filled; sideways copies
+ * there would look like samples.
+ *
+ * A caller can leave the fill off while a stream arrives and set it at
+ * the end, so the viewer sees which columns are real and which are fill.
+ *
+ * @param nCols Reach in columns each way, 0 (the default, no fill) to 64
+ * @returns 0 or a positive error code.  A change marks a spectrogram
+ *          image dirty.
+ * @memberof DasRender
+ */
+DAS_WASM_API int DasRender_setFill(DasRender* pThis, int nCols);
 
 /** Start painting what this reader reads.
  *
@@ -224,6 +284,47 @@ DAS_WASM_API const char* DasRender_note(const DasRender* pThis);
  * @memberof DasRender
  */
 DAS_WASM_API double DasRender_range(const DasRender* pThis, int bColor, int bMax);
+
+/** What the spectrogram's y bins look like.
+ *
+ * A stream that marks its y scale gets that scale, whatever this says; a
+ * page can compare the two with DasRender_isLog(pThis, 0) and point out a
+ * likely mis-marking.  A stream that marks nothing gets the scale this
+ * gives, see DasRender_yGuessed().
+ *
+ * Log if some header's bins step more evenly in log than in linear, or
+ * if all bins seen are positive and together span two decades or more
+ * (multi-band instruments whose bands are each linear).  Otherwise
+ * linear if some header's bins could tell, or include a zero bin.
+ * Updated as headers arrive.
+ *
+ * @returns one of the DASRENDER_SPACING_ values
+ * @memberof DasRender
+ */
+DAS_WASM_API int DasRender_ySpacing(const DasRender* pThis);
+
+/** Nonzero if the vertical axis is log only because the bins look log.
+ *
+ * Old das2 writers often left the y scale out of log spaced spectra, and
+ * no scale means linear.  So a spectrogram whose stream marks no y scale
+ * (no dimension scaleType, no stream yScaleType) takes the one
+ * DasRender_ySpacing() gives, re-decided as headers arrive, up to the
+ * first pan or reframe.  A turn to log mid stream repaints what was
+ * painted.  A stream that says "linear" is never overruled.
+ * @memberof DasRender
+ */
+DAS_WASM_API int DasRender_yGuessed(const DasRender* pThis);
+
+/** Nonzero if the color axis is log only because the values look it.
+ *
+ * Like the vertical axis, see DasRender_yGuessed(): a spectrogram whose
+ * stream marks no color scale gets log if nearly all its painted values
+ * (99% or more) are positive and those span three decades or more
+ * between their 0.1 and 99.9 percentiles.  Decided once, at the first
+ * color fit; a stream that says "linear" is never overruled.
+ * @memberof DasRender
+ */
+DAS_WASM_API int DasRender_zGuessed(const DasRender* pThis);
 
 /** Nonzero if the vertical (bColor 0) or color (bColor 1) axis is log */
 DAS_WASM_API int DasRender_isLog(const DasRender* pThis, int bColor);

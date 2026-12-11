@@ -75,6 +75,7 @@
 		overflow-wrap: anywhere;
 	}
 	.qp-err { border-color: var(--err); color: var(--err); }
+	.qp-warn { color: var(--err); opacity: 0.65; font-size: 0.85em; margin: 0.3em 0; }
 	.qp-stop { border-color: var(--err); color: var(--err); }
 	.qp-btns { display: flex; gap: 0.5em; flex: none; }
 
@@ -98,6 +99,30 @@
 	.qp-out .qp-holder { flex: 1 0 auto; }
 	.qp-out .qp-range { margin-bottom: 0.3em; }
 	body:has(.qp-out) { overflow: hidden; }
+
+	/* Popped out on a short screen, a phone on its side: every line of
+	 * text is height the plot doesn't get.  Title and time range share
+	 * one line, cut short if need be; the caption goes (the color range
+	 * and scale notes are for a desk, not a poster stand); status and the
+	 * mis-marked note keep a line each. */
+	@media (max-height: 500px) {
+		.qp.qp-out { padding: 0.2em 0.5em; }
+		.qp-out .qp-head { align-items: center; }
+		.qp-out .qp-head > div:first-child {
+			display: flex; align-items: baseline; gap: 0.8em; min-width: 0; flex: 1 1 auto;
+		}
+		.qp-out .qp-title {
+			font-size: 0.9em; margin: 0; min-width: 0;
+			white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+		}
+		.qp-out .qp-range { margin: 0; white-space: nowrap; font-size: 0.8em; }
+		.qp-out .qp-btns button { padding: 0.15em 0.6em; font-size: 0.85em; }
+		.qp-out .qp-caption { display: none; }
+		.qp-out .qp-status, .qp-out .qp-warn {
+			margin: 0.1em 0 0; font-size: 0.75em;
+			white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+		}
+	}
 
 	#info h3 { margin: 0.2em 0 0.4em; font-size: 1.15em; color: var(--text); }
 	#info dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.2em 0.8em; margin: 0.6em 0; }

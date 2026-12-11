@@ -6,3 +6,17 @@
 # Not every server's mime.types file lists them, so say so here.
 AddType application/wasm .wasm
 AddType text/javascript .mjs
+
+# Without Cache-Control a browser guesses how long its copy stays fresh,
+# commonly a tenth of the time since Last-Modified, and iOS Safari reuses
+# it for days.  A returning visitor then runs a new das3js.mjs against an
+# old das2c.wasm.  no-cache keeps the copy but asks every time; an
+# unchanged file is a 304 with no body, so it costs a round trip, not a
+# download.  Header also falls under "AllowOverride FileInfo".  Without
+# mod_headers this block is skipped silently: check a response with
+# curl -I after deploying.
+<IfModule mod_headers.c>
+	<FilesMatch "\.(wasm|mjs|js|html|json|css)$">
+		Header set Cache-Control "no-cache"
+	</FilesMatch>
+</IfModule>

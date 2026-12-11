@@ -21,6 +21,21 @@
  * remembers which span it holds complete, so a gap fetch that was stopped
  * is asked for again on the next pan.
  *
+ * Zoom, time only: the mouse wheel over the data area (Ctrl+wheel in the
+ * page, so the page still scrolls under a plain wheel; a trackpad pinch
+ * arrives as Ctrl+wheel too) or a two finger pinch.  While the gesture
+ * runs the last frame is stretched, nearest pixel, no smoothing.  When it
+ * settles the renderer starts over on the new window (DasRender.reframe,
+ * which keeps the vertical and color scales) and the whole window is
+ * fetched, with the request's time resolution set to about one sample
+ * per column so a zoom out doesn't ask for the full rate.
+ *
+ * Gap fill: on a short window or a big screen, records land columns
+ * apart and the picture is striped.  The renderer spreads each painted
+ * pixel up to FILL_COLS sideways, in the image only.  It's off while a
+ * window downloads and switched on at the end, so the real columns are
+ * seen first.
+ *
  * Pop out: the header's button (or Esc, or the browser's Back) lifts the
  * plot into an overlay over the whole viewport and returns it.  The
  * page's CSS does the lifting, see .qp-out in Catalog.html; this file
@@ -62,10 +77,32 @@ const FRAME_MS = 66;
 
 const NTICK = 10;   /* intervals, so NTICK + 1 tick marks */
 
-/* Axis text scale when popped out.  The labels are sized in CSS pixels
- * and so stay small on a big screen; the margins, ticks and gaps scale
- * with them so nothing clips. */
-const POP_TEXT = 2;
+/* Gap fill reach in columns, see DasRender.setFill().  A record paints
+ * one column; on a wide or short window records land several columns
+ * apart and the picture is striped.  The fill spreads each painted pixel
+ * up to this far sideways, display only.  Past twice this the stripes
+ * stay, which is fine: only "some" zoom is promised. */
+const FILL_COLS = 4;
+
+/* Wheel zoom: the window scales by exp(WHEEL_K * deltaY) per event, deltaY
+ * in pixels.  A mouse notch (~100 px in Chrome, 3 lines = 48 px in
+ * Firefox) is then a 1.15 to 1.35x step.  SETTLE_MS without a wheel event
+ * ends the gesture. */
+const WHEEL_K = 0.003;
+const SETTLE_MS = 250;
+
+/* Zoom limits, ms.  Below a second the ms precision of the request times
+ * starts to show; past fifty years no mission has data. */
+const MIN_SPAN = 1e3, MAX_SPAN = 50 * 365.25 * 86400e3;
+
+/* Axis text scale when popped out, from the viewport's short side: 1 at
+ * POP_REF CSS px or less, growing in step to POP_TEXT.  A CSS pixel is
+ * already about a constant viewing angle, so 11 px reads the same on a
+ * phone held close as on a monitor at arm's length; what calls for
+ * bigger text is a big screen seen from further off (a poster stand, a
+ * projector).  So a landscape phone (~390 px) gets 1, a 1080 px desktop
+ * 2.  The margins, ticks and gaps scale with the text so nothing clips. */
+const POP_TEXT = 2, POP_REF = 540;
 
 function el(tag, props = {}, ...kids)
 {
@@ -119,6 +156,15 @@ function shifted(x, n, dw)
 	return {t0: x.t0 - ms, t1: x.t1 - ms};
 }
 
+/* A window of the given span around time `at`, which stays at fraction f
+ * of the width: the point under the cursor or between the fingers holds
+ * still.  The span is clamped to the zoom limits. */
+function around(at, f, span)
+{
+	span = Math.min(MAX_SPAN, Math.max(MIN_SPAN, span));
+	return {t0: at - f * span, t1: at - f * span + span};
+}
+
 const STOPPED = {state: 'stopped', kind: 'none', bytes: 0, message: ''};
 
 export class QuickPlot {
@@ -129,6 +175,7 @@ export class QuickPlot {
 	#run = null;    /* promise of the latest queued job, see #queue() */
 	#seq = 0;       /* bumped by every job and by stop(), see #queue() */
 	#sized = 0;     /* timer that settles a burst of resize events */
+	#lastUrl = '';  /* the last request, see url */
 
 	/** Called with true when a fetch starts and false when it ends */
 	onchange = null;
@@ -166,6 +213,9 @@ export class QuickPlot {
 
 	/** The latest start's or pan's promise, see start() */
 	get done(){ return this.#run; }
+
+	/** The URL of the last request sent, '' before the first */
+	get url(){ return this.#lastUrl; }
 
 	/** The time range on screen, epoch ms {t0, t1}, or null */
 	get range(){ return (this.#v && this.#v.x) ? {...this.#v.x} : null; }
@@ -249,6 +299,8 @@ export class QuickPlot {
 		const canvas = el('canvas', {className: 'qp-canvas'});
 		const status = el('p', {className: 'qp-status'}, 'requesting...');
 		const caption = el('p', {className: 'qp-caption'});
+		/* Dim red advice when the bins and the stream's y scale disagree */
+		const warn = el('p', {className: 'qp-warn', hidden: true});
 		/* Stop sits in the header, upper right, and only while fetching */
 		const stop = el('button', {type: 'button', className: 'qp-stop'}, 'Stop');
 		stop.addEventListener('click', () => this.stop());
@@ -262,20 +314,22 @@ export class QuickPlot {
 		/* The holder is what the pop out stretches to fill the viewport;
 		 * #layout() measures it, then sizes the canvas to match */
 		const holder = el('div', {className: 'qp-holder'}, canvas);
-		const wrap = el('div', {className: 'qp'}, head, holder, status, caption);
+		const wrap = el('div', {className: 'qp'}, head, holder, status, caption, warn);
 		this.#box.replaceChildren(wrap);
 		this.#box.hidden = false;
 		this.#box.scrollIntoView({block: 'nearest', behavior: 'smooth'});
 
 		const v = {
-			src, wrap, holder, canvas, status, caption, stop, pop, range,
+			src, wrap, holder, canvas, status, caption, warn, stop, pop, range,
 			ctx: null, g: null, ren: null,
 			x: null,         /* time on screen, epoch ms {t0, t1} */
 			cover: null,     /* the span painted complete, [c0, c1] ms */
 			base: null,      /* the settings minus the time range */
 			kMin: null, kMax: null,
-			drag: null,      /* the drag in progress, see #grab() */
-			held: 0,         /* pans released but not yet applied */
+			view: null,      /* the window the canvas shows, = x but for previews */
+			gest: null,      /* the gesture in progress, see #grab() */
+			held: 0,         /* gestures released but not yet applied */
+			kRes: null,      /* the time resolution's key, if the source has one */
 			last: 0,         /* time of the last frame */
 			out: false,      /* popped out over the page */
 		};
@@ -308,40 +362,75 @@ export class QuickPlot {
 		else if(this.#v) this.#popOut(this.#v, false);
 	}
 
-	/* A new renderer sized to the plot's box, and the whole window on
-	 * screen fetched into it.  Queued like a pan: the fetch it replaces has
-	 * freed its reader, which points into the old renderer, before the old
-	 * renderer is freed here. */
+	/* Size the picture to the plot's box again (pop out, return, a resize)
+	 * and fetch the window on screen.  Queued like a pan: the fetch it
+	 * replaces has freed its reader, which points into the renderer, by
+	 * the time the renderer is reframed. */
 	#reframe(v)
 	{
 		return this.#queue(seq => {
 			if(this.#v !== v || !v.x) return STOPPED;
-			v.drag = null;   /* a drag caught mid way is dropped, not applied */
-			for(const m of v.wrap.querySelectorAll('.qp-msg')) m.remove();
-			v.canvas.hidden = false;
-			let url;
-			try{
-				if(v.ren){ v.ren.free(); v.ren = null; }
-				v.g = this.#layout(v);
-				v.ren = this.#das.newRender(v.g.dw, v.g.dh);
-				v.ren.setX(isoMs(v.x.t0), isoMs(v.x.t1));
-				url = this.#url(v, v.x.t0, v.x.t1);
-			}
-			catch(e){
-				this.#say(v, e.message, true);
-				return {state: 'failed', kind: 'none', bytes: 0, message: e.message};
-			}
-			v.cover = null;
-
-			/* Resizing the canvas blanked it; frame the empty picture now, the
-			 * fetch paints into it */
-			const {ctx, g} = v;
-			ctx.fillStyle = '#000';
-			ctx.fillRect(g.dl, g.dt, g.dw, g.dh);
-			this.#axes(ctx, g, v.x, v.ren.axis(false));
-			if(seq !== this.#seq) return STOPPED;   /* toggled again, or Stop */
-			return this.#fetch(v, url, v.x.t0, v.x.t1, false);
+			return this.#restart(v, seq, null);
 		});
+	}
+
+	/* Zoom to window x, released from a gesture: the stretched preview
+	 * stays up until this runs */
+	#zoom(v, x)
+	{
+		++v.held;
+		return this.#queue(seq => {
+			--v.held;
+			if(this.#v !== v) return STOPPED;
+			return this.#restart(v, seq, x);
+		});
+	}
+
+	/* The renderer started over at the box's size on window x (or the one
+	 * on screen), and the whole window fetched into it.  reframe() keeps
+	 * the vertical and color scales, so a zoom or a pop out doesn't shift
+	 * the colors.  A zoom also asks for about one sample per column. */
+	#restart(v, seq, x)
+	{
+		v.gest = null;   /* a gesture caught mid way is dropped, not applied */
+		for(const m of v.wrap.querySelectorAll('.qp-msg')) m.remove();
+		v.canvas.hidden = false;
+		let url;
+		try{
+			v.g = this.#layout(v);
+			if(x){
+				v.x = x;
+				/* Seconds per device column, 3 digits; all the surveyed
+				 * catalogs give resolution and interval in seconds */
+				if(v.kRes) v.base[v.kRes] = String(Number(((x.t1 - x.t0) / 1e3 / v.g.dw).toPrecision(3)));
+			}
+			const beg = isoMs(v.x.t0), end = isoMs(v.x.t1);
+			if(v.ren) v.ren.reframe(v.g.dw, v.g.dh, beg, end);
+			else{
+				v.ren = this.#das.newRender(v.g.dw, v.g.dh);
+				v.ren.setX(beg, end);
+			}
+			url = this.#url(v, v.x.t0, v.x.t1);
+		}
+		catch(e){
+			this.#say(v, e.message, true);
+			return {state: 'failed', kind: 'none', bytes: 0, message: e.message};
+		}
+		v.cover = null;
+		v.view = {...v.x};
+		v.range.textContent = spanText(v.x);
+		/* No browser page scroll from inside the overlay, so it can have
+		 * every touch; in the page vertical swipes still scroll */
+		v.canvas.style.touchAction = v.out ? 'none' : 'pan-y';
+
+		/* Resizing the canvas blanked it; frame the empty picture now, the
+		 * fetch paints into it */
+		const {ctx, g} = v;
+		ctx.fillStyle = '#000';
+		ctx.fillRect(g.dl, g.dt, g.dw, g.dh);
+		this.#axes(ctx, g, v.x, v.ren.axis(false));
+		if(seq !== this.#seq) return STOPPED;   /* toggled again, or Stop */
+		return this.#fetch(v, url, v.x.t0, v.x.t1, false);
 	}
 
 	/* The request URL for ms a to b: the original request with its time
@@ -378,6 +467,9 @@ export class QuickPlot {
 			const s = v.src;
 			v.kMin = s.key('time.min');
 			v.kMax = s.key('time.max');
+			/* Resolution for a das2 style source, the output interval for a
+			 * computed one (SPICE); zooms set it, see #restart() */
+			v.kRes = s.key('time.res') ?? s.key('time.inter');
 			const val = k => res.entries.find(e => e.key === k)?.value;
 			const beg = val(v.kMin), end = val(v.kMax);
 			v.base = {};
@@ -387,6 +479,7 @@ export class QuickPlot {
 			}
 
 			v.x = this.#timeAxis(beg, end);
+			v.view = {...v.x};
 			v.range.textContent = `${beg} to ${end} UTC`;
 			v.g = this.#layout(v);
 			v.ctx = v.canvas.getContext('2d');
@@ -411,17 +504,21 @@ export class QuickPlot {
 	}
 
 	/* Copy the renderer's pixels to the canvas, at most every FRAME_MS
-	 * unless forced.  Not while a drag shows its own picture, nor between
-	 * a release and the pan it asked for. */
+	 * unless forced.  Not while a gesture shows its own picture, nor
+	 * between a release and the pan or zoom it asked for. */
 	#paint(v, force)
 	{
-		if(v.drag || v.held || !v.ren) return;
+		if(v.gest || v.held || !v.ren) return;
+		v.view = v.x;
 		const now = performance.now();
 		if(!force && (now - v.last < FRAME_MS)) return;
 		v.last = now;
 		if(v.ren.dirty) v.ctx.putImageData(v.ren.imageData(), v.g.dl, v.g.dt);
 		this.#axes(v.ctx, v.g, v.x, v.ren.axis(false));
 		v.caption.textContent = describe(v.ren);
+		const w = misMarked(v.ren);
+		v.warn.textContent = w;
+		v.warn.hidden = !w;
 	}
 
 	/* One fetch into the plot's renderer, covering ms a to b.  isGap marks
@@ -431,10 +528,17 @@ export class QuickPlot {
 	{
 		const ctl = new AbortController();
 		this.#ctl = ctl;
+		this.#lastUrl = url;
 		if(this.onchange) this.onchange(true);
 		v.stop.hidden = false;
 		const what = isGap ? `${spanText({t0: a, t1: b})}: ` : '';
 		v.status.textContent = `${what}requesting...`;
+
+		/* A whole window downloads unfilled, so the viewer watches the real
+		 * columns arrive and then sees the fill spread at the end.  A pan's
+		 * gap keeps the fill on: turning it off would stripe the part of
+		 * the picture that didn't change. */
+		if(!isGap) v.ren.setFill(0);
 
 		let bytes = 0, exc = '';
 		const t0 = performance.now();
@@ -450,6 +554,7 @@ export class QuickPlot {
 				},
 			});
 			strm.free();   /* only the picture is wanted here */
+			v.ren.setFill(FILL_COLS);
 			this.#paint(v, true);
 
 			/* Complete, so the span is known even if it held nothing.  Gaps
@@ -467,6 +572,7 @@ export class QuickPlot {
 			return {state: 'done', kind, bytes, message: exc};
 		}
 		catch(e){
+			v.ren.setFill(FILL_COLS);
 			this.#paint(v, true);   /* whatever arrived stays on screen */
 			const kind = v.ren.kind;
 			if(e.name === 'AbortError'){
@@ -492,59 +598,178 @@ export class QuickPlot {
 		}
 	}
 
-	/* Drag to pan.  Pointer events cover mouse, pen and touch alike;
-	 * pointer capture keeps the moves coming when the pointer leaves the
-	 * canvas mid-drag.  touch-action pan-y leaves vertical swipes to the
-	 * page's scrolling and gives sideways ones to us. */
+	/* Gestures: drag to pan, pinch or wheel to zoom.  Pointer events cover
+	 * mouse, pen and touch alike; pointer capture keeps the moves coming
+	 * when a pointer leaves the canvas mid-drag.
+	 *
+	 * Every gesture starts from a snapshot of the data area and the window
+	 * it shows (x0), and previews its target window by stretching the
+	 * snapshot (#preview).  On release a pure sideways move is a pan, which
+	 * fetches only the exposed strip; anything that changed the span is a
+	 * zoom, which fetches the whole window. */
 	#grab(v)
 	{
 		/* v.g is read at each event, not captured here: a pop out replaces
 		 * it with the new size */
-		const {canvas, ctx} = v;
+		const {canvas} = v;
+		const pts = new Map();   /* pointerId -> clientX, the pointers down */
 		canvas.style.cursor = 'grab';
 		canvas.style.touchAction = 'pan-y';
 
 		canvas.addEventListener('pointerdown', e => {
-			if(e.button !== 0 || this.#v !== v || !v.ren) return;
-			const g = v.g;
-			const r = canvas.getBoundingClientRect();
-			const px = e.clientX - r.left, py = e.clientY - r.top;
-			const L = g.dl / g.s, T = g.dt / g.s;
-			if(px < L || px > L + g.dw / g.s || py < T || py > T + g.dh / g.s) return;
+			if(this.#v !== v || !v.ren) return;
+			if(e.pointerType === 'mouse' && e.button !== 0) return;
+			if(pts.size === 0 && this.#at(v, e) === null) return;   /* margins */
+			if(pts.size >= 2) return;                             /* a third finger */
 			try{ canvas.setPointerCapture(e.pointerId); }catch{ /* synthetic events have no live pointer */ }
-			/* The picture as shown now; a fetch still running keeps feeding
-			 * the renderer but isn't drawn until the drag ends */
-			v.drag = {x0: e.clientX, n: 0, snap: ctx.getImageData(g.dl, g.dt, g.dw, g.dh)};
-			canvas.style.cursor = 'grabbing';
+			pts.set(e.pointerId, e.clientX);
 			e.preventDefault();
+
+			if(pts.size === 1){
+				/* A wheel zoom still settling is applied first, then the drag
+				 * starts from what it showed */
+				if(v.gest?.kind === 'wheel') this.#settle(v);
+				this.#begin(v, 'drag');
+				v.gest.id = e.pointerId;
+				v.gest.cx = e.clientX;
+				v.gest.n = 0;
+				canvas.style.cursor = 'grabbing';
+			}
+			else if(v.gest){
+				/* Second finger: the drag so far becomes the pinch's start.
+				 * The time under each finger is held from here on. */
+				const g = v.gest, [a, b] = [...pts.values()];
+				const fa = this.#frac(v, a), fb = this.#frac(v, b);
+				if(Math.abs(fb - fa) < 0.02) return;   /* fingers too close to tell apart */
+				const span = g.target.t1 - g.target.t0;
+				g.kind = 'pinch';
+				g.ids = [...pts.keys()];
+				g.ta = g.target.t0 + fa * span;
+				g.tb = g.target.t0 + fb * span;
+			}
 		});
 
 		canvas.addEventListener('pointermove', e => {
-			const dr = v.drag;
-			if(!dr) return;
-			const g = v.g;
-			const n = Math.round((e.clientX - dr.x0) * g.s);   /* device px */
-			if(n === dr.n) return;
-			dr.n = n;
-			/* The overhang into the margins is cleared by #axes() */
-			ctx.fillStyle = '#000';
-			ctx.fillRect(g.dl, g.dt, g.dw, g.dh);
-			ctx.putImageData(dr.snap, g.dl + n, g.dt);
-			const x = shifted(v.x, n, g.dw);
-			this.#axes(ctx, g, x, v.ren.axis(false));
-			v.range.textContent = spanText(x);
+			const g = v.gest;
+			if(!g || !pts.has(e.pointerId)) return;
+			pts.set(e.pointerId, e.clientX);
+			if(g.kind === 'drag'){
+				if(e.pointerId !== g.id) return;   /* a second finger that never made a pinch */
+				const n = Math.round((e.clientX - g.cx) * v.g.s);   /* device px */
+				if(n === g.n) return;
+				g.n = n;
+				this.#preview(v, shifted(g.x0, n, v.g.dw));
+			}
+			else if(g.kind === 'pinch'){
+				/* The window that puts time ta under finger a and tb under b */
+				const fa = this.#frac(v, pts.get(g.ids[0])), fb = this.#frac(v, pts.get(g.ids[1]));
+				const d = fb - fa;
+				if(Math.abs(d) < 0.02 || Math.sign(d) !== Math.sign(g.tb - g.ta)) return;   /* crossed */
+				const span = (g.tb - g.ta) / d;
+				this.#preview(v, around(g.ta, fa, span));
+			}
 		});
 
-		const end = () => {
-			const dr = v.drag;
-			if(!dr) return;
-			v.drag = null;
-			canvas.style.cursor = 'grab';
-			if(dr.n === 0){ this.#paint(v, true); return; }   /* a click */
-			this.#pan(v, dr.n);
+		const end = e => {
+			if(!pts.delete(e.pointerId)) return;
+			const g = v.gest;
+			if(!g || g.kind === 'wheel') return;
+			/* A pinch ends when the first of its fingers lifts; the other
+			 * one is ignored until it lifts too */
+			if(g.kind === 'pinch' || e.pointerId === g.id){
+				canvas.style.cursor = 'grab';
+				this.#settle(v);
+			}
 		};
 		canvas.addEventListener('pointerup', end);
 		canvas.addEventListener('pointercancel', end);
+
+		/* Wheel: in the page only with Ctrl (or a trackpad pinch, which
+		 * browsers send as Ctrl+wheel), so a plain wheel still scrolls the
+		 * page past the plot.  Popped out there's no page to scroll.
+		 * passive: false, or preventDefault() is ignored and the browser
+		 * zooms or scrolls the whole page as well. */
+		canvas.addEventListener('wheel', e => {
+			if(this.#v !== v || !v.ren || !(v.out || e.ctrlKey)) return;
+			if(v.gest && v.gest.kind !== 'wheel') return;   /* mid drag or pinch */
+			const f = this.#at(v, e);
+			if(f === null) return;
+			e.preventDefault();
+			if(!v.gest) this.#begin(v, 'wheel');
+			const g = v.gest;
+			const dy = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1);
+			const span = g.target.t1 - g.target.t0;
+			this.#preview(v, around(g.target.t0 + f * span, f, span * Math.exp(WHEEL_K * dy)));
+			clearTimeout(g.timer);
+			g.timer = setTimeout(() => { if(v.gest === g) this.#settle(v); }, SETTLE_MS);
+		}, {passive: false});
+	}
+
+	/* Start a gesture: snapshot what the data area shows now.  The
+	 * snapshot goes into a canvas because drawImage() can stretch a canvas
+	 * but not ImageData. */
+	#begin(v, kind)
+	{
+		const g = v.g;
+		const snap = v.snap ??= document.createElement('canvas');
+		snap.width = g.dw;
+		snap.height = g.dh;
+		snap.getContext('2d').putImageData(v.ctx.getImageData(g.dl, g.dt, g.dw, g.dh), 0, 0);
+		const x0 = {...v.view};
+		v.gest = {kind, x0, target: x0, timer: 0};
+	}
+
+	/* End the gesture: nothing changed, a pan, or a zoom */
+	#settle(v)
+	{
+		const g = v.gest;
+		if(!g) return;
+		clearTimeout(g.timer);
+		v.gest = null;
+		const {x0, target: x} = g;
+		if(x.t0 === x0.t0 && x.t1 === x0.t1){ this.#paint(v, true); return; }   /* a click */
+		if(g.kind === 'drag') this.#pan(v, g.n);
+		else this.#zoom(v, x);
+	}
+
+	/* Show window x by stretching the gesture's snapshot, nearest pixel.
+	 * Nothing is fetched until the gesture settles. */
+	#preview(v, x)
+	{
+		const {ctx, g} = v, gs = v.gest;
+		gs.target = x;
+		v.view = x;
+		const span = x.t1 - x.t0;
+		const k = (gs.x0.t1 - gs.x0.t0) / span;           /* stretch */
+		const dx = (gs.x0.t0 - x.t0) / span * g.dw;       /* old left edge, device px */
+		ctx.save();
+		ctx.fillStyle = '#000';
+		ctx.fillRect(g.dl, g.dt, g.dw, g.dh);
+		ctx.beginPath();
+		ctx.rect(g.dl, g.dt, g.dw, g.dh);
+		ctx.clip();
+		ctx.imageSmoothingEnabled = false;
+		ctx.drawImage(v.snap, g.dl + dx, g.dt, g.dw * k, g.dh);
+		ctx.restore();
+		this.#axes(ctx, g, x, v.ren.axis(false));
+		v.range.textContent = spanText(x);
+	}
+
+	/* clientX as a fraction of the data area's width, 0 at its left edge;
+	 * outside the area too, for fingers that wander */
+	#frac(v, clientX)
+	{
+		const g = v.g, r = v.canvas.getBoundingClientRect();
+		return (clientX - r.left - g.dl / g.s) / (g.dw / g.s);
+	}
+
+	/* Fraction across the data area for an event inside it, else null */
+	#at(v, e)
+	{
+		const g = v.g, r = v.canvas.getBoundingClientRect();
+		const y = e.clientY - r.top - g.dt / g.s;
+		const f = this.#frac(v, e.clientX);
+		return (f < 0 || f > 1 || y < 0 || y > g.dh / g.s) ? null : f;
 	}
 
 	/* Move the picture n device pixels and fetch what came into view */
@@ -620,7 +845,7 @@ export class QuickPlot {
 		const boxW = holder.clientWidth, boxH = holder.clientHeight;
 		canvas.style.display = '';
 
-		const k = v.out ? POP_TEXT : 1;
+		const k = v.out ? Math.min(POP_TEXT, Math.max(1, Math.min(innerWidth, innerHeight) / POP_REF)) : 1;
 		const m = {l: M.l * k, r: M.r * k, t: M.t * k, b: M.b * k};
 		const cssW = Math.max(320, boxW || 640);
 		const dw = Math.min(MAX_DW, Math.round((cssW - m.l - m.r) * s));
@@ -733,6 +958,20 @@ export class QuickPlot {
 	}
 }
 
+/* A stream whose y scale disagrees with its own bins: drawn as marked,
+ * but said so.  A stream that marks no scale gets the one its bins
+ * suggest (DasRender.yGuessed), so this is about streams that do mark
+ * one. */
+function misMarked(ren)
+{
+	const sp = ren.ySpacing, log = ren.axis(false).log;
+	if(sp === 'log' && !log)
+		return 'Possibly mis-marked stream: the y bins look log spaced, but the stream marks a linear y axis.';
+	if(sp === 'linear' && log)
+		return 'Possibly mis-marked stream: the y bins look linearly spaced, but the stream asks for a log y axis.';
+	return '';
+}
+
 /* What was painted, for the line under the plot */
 function describe(ren)
 {
@@ -740,6 +979,8 @@ function describe(ren)
 	if(ren.kind === 'spectrogram') s += `, color ${rangeText(ren.axis(true))}`;
 	else if(ren.kind === 'density') s += ', color is log(samples per pixel)';
 	if(ren.skipped) s += `; ${ren.skipped} dataset(s) of another shape skipped`;
+	if(ren.yGuessed) s += '; log y from the bin spacing, the stream marks no scale';
+	if(ren.zGuessed) s += '; log color from the value range, the stream marks no scale';
 	if(ren.note) s += `; ${ren.note}`;
 	return s;
 }

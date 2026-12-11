@@ -59,6 +59,11 @@
 #define DR_MIN_PTS    256    /* don't judge outliers on fewer points */
 #define DR_NARROW_AT  0.10   /* fraction of width painted before the narrowing refit */
 #define DR_TAIL       0.001  /* percentile clipped from each end on refit */
+#define DR_FILL_MAX   64     /* widest gap fill reach, columns each way */
+#define DR_SPACING_MIN 1.5   /* bins spanning less than this ratio can't tell log from linear */
+#define DR_LOG_SPAN   100.0  /* positive bins spanning this ratio (2 decades) look log */
+#define DR_ZLOG_DEC   3.0    /* silent color: positive values spanning this many decades go log */
+#define DR_ZNEG_FRAC  0.01   /* ...unless more than this share is zero or negative */
 #define DR_PAD        0.05   /* fraction of span added to each end on refit */
 
 /* ************************************************************************* */
@@ -151,8 +156,11 @@ typedef struct dr_ds {
 	bool    bFill;
 	double  rFill;         /* fill, through the same double conversion as data */
 
-	/* Spectrogram bins: edges in y axis space, then rows in the image */
+	/* Spectrogram bins: centers as given, edges in y axis space, then rows
+	 * in the image.  The raw centers are kept so the edges can be worked
+	 * out again if the axis turns log, see _yFromBins(). */
 	int     nBins;
+	double* pRaw;
 	double* pLo;
 	double* pHi;
 	double* pMid;
@@ -181,6 +189,7 @@ struct das_render {
 	uint32_t  uMaxCount;
 	uint8_t*    pRgba;
 	bool      bDirty;
+	int       nFill;       /* spectrogram gap fill reach, columns; see setFill */
 
 	double rPaintMs;
 	double rValues;        /* values painted, repaints included */
@@ -200,7 +209,19 @@ struct das_render {
 	double rYMax;
 	DasUnits yUnits;
 
+	bool   bYSilent;        /* the stream marks no y scale: the bins pick, see _yFromBins */
+	bool   bYGuessed;       /* ...and they picked log */
+
+	/* What the y bins' spacing says, see _noteSpacing() */
+	bool   bYLogSpaced;     /* some header's bins step evenly in log */
+	bool   bYLinSpaced;     /* some header's bins step evenly in linear */
+	bool   bYNonPos;        /* a bin center at or below zero */
+	double rYPosMin;        /* positive bin centers seen, 0 for none yet */
+	double rYPosMax;
+
 	/* Color axis, spectrograms only */
+	bool   bZSilent;        /* the stream marks no color scale, see _zFromValues */
+	bool   bZGuessed;       /* ...and the values made it log */
 	bool   bZLog;
 	bool   bZSet;
 	double rZMin;
@@ -335,7 +356,7 @@ static const char* _axis(const DasDim* pDim)
 /* Log or linear: the dimension's own scaleType, else the stream's
  * <axis>ScaleType.  das3 streams keep it on the stream; the das2
  * upconverter has already moved it onto the dimension. */
-static bool _isLog(const DasDim* pDim, const DasStream* pSd)
+static const char* _scaleType(const DasDim* pDim, const DasStream* pSd)
 {
 	const char* s = DasDesc_val((const DasDesc*)pDim, "scaleType");
 	if((s == NULL)&&(pSd != NULL)&&(_axis(pDim)[0] != '\0')){
@@ -343,6 +364,12 @@ static bool _isLog(const DasDim* pDim, const DasStream* pSd)
 		snprintf(sName, sizeof(sName), "%sScaleType", _axis(pDim));
 		s = DasDesc_val((const DasDesc*)pSd, sName);
 	}
+	return s;
+}
+
+static bool _isLog(const DasDim* pDim, const DasStream* pSd)
+{
+	const char* s = _scaleType(pDim, pSd);
 	return (s != NULL)&&(strcasecmp(s, "log") == 0);
 }
 
@@ -385,6 +412,7 @@ static void _freeDs(dr_ds* p)
 {
 	free(p->pLo); free(p->pHi); free(p->pMid); free(p->pRow0); free(p->pRow1);
 	free(p->pOffPx);
+	free(p->pRaw);
 	memset(p, 0, sizeof(dr_ds));
 }
 
@@ -450,27 +478,82 @@ static int _cmpDbl(const void* a, const void* b)
 	return (x < y) ? -1 : ((x > y) ? 1 : 0);
 }
 
+/* Record what one header's y bin centers (in y units, not log) say
+ * about the axis.  Advice only: the scale stays the one the stream
+ * marked, see DasRender_ySpacing().
+ *
+ * Even steps decide it: the bins are log spaced if the steps in log
+ * space vary less (max over min) than the steps in linear space.  No
+ * tuned threshold, and the few digits catalogs print tags with don't
+ * upset it.  Bins over too small a ratio can't tell either way.  Across
+ * headers the positive centers are pooled too, for multi-band
+ * instruments whose bands are each linear but together span decades. */
+static void _noteSpacing(DasRender* pThis, const double* pCtr, int nBins)
+{
+	double* p = (double*)malloc(nBins * sizeof(double));
+	if(p == NULL) return;
+	int n = 0;
+	for(int b = 0; b < nBins; ++b){
+		double r = pCtr[b];
+		if(!isfinite(r)) continue;
+		p[n++] = r;
+		if(r <= 0){ pThis->bYNonPos = true; continue; }
+		if((pThis->rYPosMin == 0)||(r < pThis->rYPosMin)) pThis->rYPosMin = r;
+		if(r > pThis->rYPosMax) pThis->rYPosMax = r;
+	}
+	qsort(p, n, sizeof(double), _cmpDbl);
+
+	if((n >= 3)&&(p[0] > 0)&&(p[n-1] / p[0] >= DR_SPACING_MIN)){
+		double dMin = INFINITY, dMax = 0, lMin = INFINITY, lMax = 0;
+		for(int i = 1; i < n; ++i){
+			if(p[i] <= p[i-1]) continue;   /* repeated centers */
+			double d = p[i] - p[i-1], l = log(p[i] / p[i-1]);
+			if(d < dMin) dMin = d;
+			if(d > dMax) dMax = d;
+			if(l < lMin) lMin = l;
+			if(l > lMax) lMax = l;
+		}
+		if(dMax > 0){
+			if(lMax / lMin < dMax / dMin) pThis->bYLogSpaced = true;
+			else pThis->bYLinSpaced = true;
+		}
+	}
+	else if((n >= 3)&&(p[0] <= 0))
+		pThis->bYLinSpaced = true;   /* a zero bin: an FFT, linear by nature */
+	free(p);
+}
+
 /* Bin edges in axis space, halfway to each neighbor.  How far a bin may
  * actually stretch is limited in pixels, by _spanRows(), since that's
  * what "short distance" means on screen.  Returns false if no usable
  * centers. */
+static bool _edges(DasRender* pThis, dr_ds* pD);
+
 static bool _binEdges(DasRender* pThis, dr_ds* pD, const double* pCtr, int nBins)
 {
 	pD->nBins = nBins;
+	pD->pRaw  = (double*)malloc(nBins * sizeof(double));
 	pD->pLo   = (double*)malloc(nBins * sizeof(double));
 	pD->pHi   = (double*)malloc(nBins * sizeof(double));
 	pD->pMid  = (double*)malloc(nBins * sizeof(double));
 	pD->pRow0 = (int*)calloc(nBins, sizeof(int));
 	pD->pRow1 = (int*)calloc(nBins, sizeof(int));
-	double* pSorted = (double*)malloc(nBins * sizeof(double));
-	if(!pD->pLo || !pD->pHi || !pD->pMid || !pD->pRow0 || !pD->pRow1 || !pSorted){
-		free(pSorted);
+	if(!pD->pRaw || !pD->pLo || !pD->pHi || !pD->pMid || !pD->pRow0 || !pD->pRow1)
 		return false;
-	}
+	memcpy(pD->pRaw, pCtr, nBins * sizeof(double));
+	return _edges(pThis, pD);
+}
+
+/* Centers and edges in the current y axis space from the raw centers */
+static bool _edges(DasRender* pThis, dr_ds* pD)
+{
+	int nBins = pD->nBins;
+	double* pSorted = (double*)malloc(nBins * sizeof(double));
+	if(pSorted == NULL) return false;
 
 	int nGood = 0;
 	for(int b = 0; b < nBins; ++b){
-		double r = pCtr[b];
+		double r = pD->pRaw[b];
 		if(pThis->bYLog) r = (r > 0) ? log10(r) : NAN;
 		pD->pMid[b] = r;
 		if(!isnan(r)) pSorted[nGood++] = r;
@@ -520,7 +603,9 @@ static void _paintSpectro(DasRender* pThis, dr_ds* pD, ptrdiff_t iRec)
 
 	int nW = pThis->nW;
 	float* pGrid = pThis->pVal;
-	bool bAny = false;
+	/* Counted in a local and added once: a store through pThis per value
+	 * is a memory round trip the compiler can't always keep in a register */
+	size_t uPainted = 0;
 	for(size_t b = 0; b < uN; ++b){
 		double r;
 		if(!_val(pZ + b*uSz, vt, &r) || isnan(r)) continue;
@@ -530,16 +615,16 @@ static void _paintSpectro(DasRender* pThis, dr_ds* pD, ptrdiff_t iRec)
 			r = log10(r);
 		}
 		float f = (float)r;
-		++(pThis->rValues);
+		++uPainted;
 		for(int nRow = pD->pRow0[b]; nRow < pD->pRow1[b]; ++nRow){
 			float* p = pGrid + (size_t)nRow*nW + nCol;
 			if(f > *p) *p = f;
 		}
-		bAny = true;
 	}
 	dec_DasAry(pZAry);
+	pThis->rValues += (double)uPainted;
 
-	if(bAny){
+	if(uPainted > 0){
 		pThis->bDirty = true;
 		if(nCol > pThis->nMaxCol) pThis->nMaxCol = nCol;
 		if(nCol < pThis->nMinCol) pThis->nMinCol = nCol;
@@ -588,27 +673,6 @@ static bool _offsets(DasRender* pThis, dr_ds* pD, ptrdiff_t iRec, ptrdiff_t nIte
 	pD->nOff = (int)nItems;
 	dec_DasAry(pAry);
 	return true;
-}
-
-static inline void _densityPoint(DasRender* pThis, double rX, double r)
-{
-	int nCol = (int)floor(rX);
-	if((nCol < 0)||(nCol >= pThis->nW)) return;
-
-	++(pThis->nPts);
-	++(pThis->rValues);
-	double rSpan = pThis->rYMax - pThis->rYMin;
-	if(r < pThis->rYMin){ ++(pThis->nBelow); return; }
-	if(r > pThis->rYMax){ ++(pThis->nAbove); return; }
-
-	double rFrac = (pThis->rYMax - r) / rSpan;   /* 0 at the top */
-	int nRow = (int)(rFrac * pThis->nH);
-	if(nRow >= pThis->nH) nRow = pThis->nH - 1;
-
-	uint32_t* p = pThis->pCount + (size_t)nRow*pThis->nW + nCol;
-	if(++(*p) > pThis->uMaxCount) pThis->uMaxCount = *p;
-	if(nCol > pThis->nMaxCol) pThis->nMaxCol = nCol;
-	if(nCol < pThis->nMinCol) pThis->nMinCol = nCol;
 }
 
 static void _paintDensity(DasRender* pThis, dr_ds* pD, ptrdiff_t iRec)
@@ -670,7 +734,18 @@ static void _paintDensity(DasRender* pThis, dr_ds* pD, ptrdiff_t iRec)
 	DasUnits tUnits = (pD->pTime != NULL) ? DasVar_units(pD->pTime) : NULL;
 	bool bLog = pThis->bYLog;
 
-	uint64_t nBefore = pThis->nPts;
+	/* The point loop works from locals, folded back into pThis once per
+	 * record.  The ranges can't move inside a record (refits run between
+	 * packets, see _densityCheck), so the row scale is fixed here and the
+	 * divide per point becomes a multiply. */
+	const int nW = pThis->nW, nH = pThis->nH;
+	const double rYMin = pThis->rYMin, rYMax = pThis->rYMax;
+	const double rRowPerY = nH / (rYMax - rYMin);   /* rows per axis unit */
+	uint32_t* const pCount = pThis->pCount;
+	uint32_t uMaxCount = pThis->uMaxCount;
+	uint64_t nPts = 0, nBelow = 0, nAbove = 0;
+	int nMinCol = pThis->nMinCol, nMaxCol = pThis->nMaxCol;
+
 	for(size_t i = 0; i < uN; ++i){
 		double r;
 		if(!_val(pV + i*uSz, vt, &r) || isnan(r)) continue;
@@ -689,9 +764,32 @@ static void _paintDensity(DasRender* pThis, dr_ds* pD, ptrdiff_t iRec)
 		}
 		else
 			rX = rBasePx;
-		_densityPoint(pThis, rX, r);
+
+		int nCol = (int)floor(rX);
+		if((nCol < 0)||(nCol >= nW)) continue;
+		++nPts;
+		if(r < rYMin){ ++nBelow; continue; }
+		if(r > rYMax){ ++nAbove; continue; }
+
+		int nRow = (int)((rYMax - r) * rRowPerY);   /* 0 at the top */
+		if(nRow >= nH) nRow = nH - 1;
+
+		uint32_t* p = pCount + (size_t)nRow*nW + nCol;
+		if(++(*p) > uMaxCount) uMaxCount = *p;
+		if(nCol > nMaxCol) nMaxCol = nCol;
+		if(nCol < nMinCol) nMinCol = nCol;
 	}
-	if(pThis->nPts > nBefore) pThis->bDirty = true;
+
+	/* Every in-window point counts toward the outlier check and the
+	 * painter's rate, painted or out of range, as before */
+	pThis->nPts += nPts;
+	pThis->nBelow += nBelow;
+	pThis->nAbove += nAbove;
+	pThis->rValues += (double)nPts;
+	pThis->uMaxCount = uMaxCount;
+	pThis->nMinCol = nMinCol;
+	pThis->nMaxCol = nMaxCol;
+	if(nPts > 0) pThis->bDirty = true;
 
 	if(pTAry) dec_DasAry(pTAry);
 	if(pVAry) dec_DasAry(pVAry);
@@ -900,10 +998,65 @@ static void _densityCheck(DasRender* pThis)
 	_repaint(pThis);
 }
 
+/* A stream that marks no color scale gets log if its painted values say
+ * so: nearly all positive (no more than DR_ZNEG_FRAC zero or below), and
+ * the positive ones spanning DR_ZLOG_DEC decades or more between their
+ * 0.1 and 99.9 percentiles.  Spectral densities do; signed quantities,
+ * phases and differences don't.  Decided once, at the first color fit.
+ *
+ * The grid holds linear values until then.  Each pixel keeps the peak of
+ * what landed on it, and log10 keeps order, so taking the log of the grid
+ * in place gives exactly what painting in log would have: no repaint. */
+static void _zFromValues(DasRender* pThis)
+{
+	if(!pThis->bZSilent || pThis->bZLog || pThis->bZSet || pThis->bLocked) return;
+	size_t uPx = (size_t)pThis->nW * pThis->nH;
+	float* pGrid = pThis->pVal;
+	uint64_t nPos = 0, nOther = 0;
+	double lMin = INFINITY, lMax = -INFINITY;
+	for(size_t u = 0; u < uPx; ++u){
+		float f = pGrid[u];
+		if(f == -INFINITY) continue;
+		if(f <= 0){ ++nOther; continue; }
+		++nPos;
+		double l = log10(f);
+		if(l < lMin) lMin = l;
+		if(l > lMax) lMax = l;
+	}
+	if((nPos == 0)||(nOther > (nPos + nOther) * DR_ZNEG_FRAC)) return;
+	if(lMax - lMin < DR_ZLOG_DEC) return;   /* can't reach it even untrimmed */
+
+	/* Trimmed span, from a histogram of the logs */
+	uint32_t aHist[DR_HIST] = {0};
+	double rW = (lMax - lMin) / DR_HIST;
+	for(size_t u = 0; u < uPx; ++u){
+		float f = pGrid[u];
+		if(!(f > 0)) continue;
+		int i = (int)((log10(f) - lMin) / rW);
+		if(i >= DR_HIST) i = DR_HIST - 1;
+		++aHist[i];
+	}
+	uint64_t nCut = (uint64_t)(nPos * DR_TAIL), nCum = 0;
+	int iLo = 0, iHi = DR_HIST - 1;
+	for(int i = 0; i < DR_HIST; ++i){ nCum += aHist[i]; if(nCum > nCut){ iLo = i; break; } }
+	nCum = 0;
+	for(int i = DR_HIST - 1; i >= 0; --i){ nCum += aHist[i]; if(nCum > nCut){ iHi = i; break; } }
+	if((iHi + 1 - iLo) * rW < DR_ZLOG_DEC) return;
+
+	for(size_t u = 0; u < uPx; ++u){
+		float f = pGrid[u];
+		if(f == -INFINITY) continue;
+		pGrid[u] = (f > 0) ? log10f(f) : -INFINITY;   /* zero and below: no color on a log axis */
+	}
+	pThis->bZLog = true;
+	pThis->bZGuessed = true;
+}
+
 /* Spectrogram color range from the painted pixels themselves, run at
  * colorize time.  Returns false if nothing is painted. */
 static bool _spectroZCheck(DasRender* pThis)
 {
+	_zFromValues(pThis);
 	size_t uPx = (size_t)pThis->nW * pThis->nH;
 	const float* pGrid = pThis->pVal;
 	uint64_t nPainted = 0, nOut = 0;
@@ -1066,6 +1219,7 @@ static bool _bindDs(DasRender* pThis, DasDs* pDs, DasDim* pTDim, DasDim* pYDim,
 			_val(p + b*uSz, vt, &r);
 			pCtr[b] = bConv ? DasUnits_convert(r, units, pThis->yUnits) : r;
 		}
+		_noteSpacing(pThis, pCtr, nBins);
 		bOk = _binEdges(pThis, pD, pCtr, nBins);
 	}
 	free(pCtr);
@@ -1075,6 +1229,24 @@ static bool _bindDs(DasRender* pThis, DasDs* pDs, DasDim* pTDim, DasDim* pYDim,
 		_note(pThis, "%s: y coordinates unreadable", DasDs_name(pDs));
 		return false;
 	}
+	return true;
+}
+
+/* A stream that marks no y scale gets the one its bins suggest,
+ * DasRender_ySpacing(), until the first pan or reframe locks the scales.
+ * Old das2 writers left the scale out on plenty of log spaced
+ * instruments; one that says "linear" is taken at its word.  Returns true
+ * if the scale just changed: every retained dataset's edges have been
+ * redone in the new axis space and the caller must start the y range
+ * over. */
+static bool _yFromBins(DasRender* pThis)
+{
+	if(!pThis->bYSilent || pThis->bLocked) return false;
+	bool bLog = (DasRender_ySpacing(pThis) == DASRENDER_SPACING_LOG);
+	if(bLog == pThis->bYLog) return false;
+	pThis->bYLog = bLog;
+	pThis->bYGuessed = bLog;
+	for(int i = 0; i < pThis->nDs; ++i) _edges(pThis, pThis->pDs + i);
 	return true;
 }
 
@@ -1097,9 +1269,11 @@ static bool _classify(DasRender* pThis, const DasStream* pSd, DasDs* pDs)
 		pThis->nKind = DASRENDER_SPECTRO;
 		snprintf(pThis->sYDim, DR_DIM_SZ, "%s", DasDim_physDim(pY));
 		pThis->bYLog = _isLog(pY, pSd);
+		pThis->bYSilent = (_scaleType(pY, pSd) == NULL);
 		DasVar* pYVar = DasDim_pointVar(pY);
 		pThis->yUnits = (pYVar != NULL) ? DasVar_units(pYVar) : NULL;
 		pThis->bZLog = _isLog(pZ, pSd);
+		pThis->bZSilent = (_scaleType(pZ, pSd) == NULL);
 		pThis->zUnits = DasVar_units(pZVar);
 	}
 	else{
@@ -1154,6 +1328,33 @@ static das_errcode _onDsDesc(DasDs* pDs, int nPktId, void* pUser)
 		return DAS_OKAY;
 	}
 	++(pThis->nDs);
+
+	/* A silent stream's scale may turn with this header's bins.  The old
+	 * range is in the old axis space, so it starts over from every
+	 * retained dataset, and what was painted is painted again. */
+	if((pThis->nKind == DASRENDER_SPECTRO) && _yFromBins(pThis)){
+		bool bHadData = pThis->bYSet;
+		double rLo = INFINITY, rHi = -INFINITY;
+		for(int i = 0; i < pThis->nDs; ++i){
+			const dr_ds* p = pThis->pDs + i;
+			for(int b = 0; b < p->nBins; ++b){
+				if(isnan(p->pMid[b])) continue;
+				if(p->pLo[b] < rLo) rLo = p->pLo[b];
+				if(p->pHi[b] > rHi) rHi = p->pHi[b];
+			}
+		}
+		pThis->bYSet = (rLo < rHi);
+		pThis->rYMin = rLo;
+		pThis->rYMax = rHi;
+		for(int i = 0; i < pThis->nDs; ++i) _spanRows(pThis, pThis->pDs + i);
+		if(bHadData && pThis->bYSet){
+			double t0 = _now_ms();
+			_repaint(pThis);
+			pThis->rPaintMs += _now_ms() - t0;
+			++(pThis->nRescales);
+		}
+		return DAS_OKAY;
+	}
 
 	/* Spectrogram y range is the union of bin edges; widening repaints */
 	if(pThis->nKind == DASRENDER_SPECTRO){
@@ -1236,17 +1437,26 @@ int DasRender_attach(DasRender* pThis, DasWasmRdr* pRdr)
 /* ************************************************************************* */
 /* Caller controls and read-outs */
 
-int DasRender_setX(DasRender* pThis, const char* sBeg, const char* sEnd)
+/* A time range as us2000, for setX and reframe */
+static int _parseX(const char* sBeg, const char* sEnd, double* pT0, double* pT1)
 {
 	DasTime dtBeg, dtEnd;
 	if((sBeg == NULL)||(sEnd == NULL)||!DasTime_fromStr(&dtBeg, sBeg)||!DasTime_fromStr(&dtEnd, sEnd))
 		return daserrf(DASERR_VALUE, "Couldn't parse time range '%s' to '%s'",
 			sBeg ? sBeg : "(null)", sEnd ? sEnd : "(null)");
 
-	double rT0 = DasTime_toPoint(&dtBeg, DASUNITS_US2000);
-	double rT1 = DasTime_toPoint(&dtEnd, DASUNITS_US2000);
-	if(rT1 <= rT0)
+	*pT0 = DasTime_toPoint(&dtBeg, DASUNITS_US2000);
+	*pT1 = DasTime_toPoint(&dtEnd, DASUNITS_US2000);
+	if(*pT1 <= *pT0)
 		return daserrf(DASERR_VALUE, "Time range '%s' to '%s' is empty", sBeg, sEnd);
+	return DAS_OKAY;
+}
+
+int DasRender_setX(DasRender* pThis, const char* sBeg, const char* sEnd)
+{
+	double rT0, rT1;
+	int nRet = _parseX(sBeg, sEnd, &rT0, &rT1);
+	if(nRet != DAS_OKAY) return nRet;
 
 	/* Repainting here would read datasets outside a stream callback, and
 	 * by now the reader that owns them may be gone.  After a pan the list
@@ -1330,6 +1540,94 @@ int DasRender_pan(DasRender* pThis, int nPx)
 	return DAS_OKAY;
 }
 
+/* Fill the empty pixels between painted columns a and b of one RGBA row
+ * (a < 0: none to the left) from the nearer of the two, at most n away.
+ * On an odd gap the middle pixel goes to a, the left one.  A gap wider
+ * than 2n keeps a black middle: that is a real hole in the data, or at
+ * least one too wide to paper over. */
+static inline void _fillGap(uint8_t* pRow, int a, int b, int n)
+{
+	int nGap = b - a - 1;
+	if(a < 0){
+		int nR = (b < n) ? b : n;
+		for(int c = b - nR; c < b; ++c) memcpy(pRow + c*4, pRow + b*4, 4);
+		return;
+	}
+	int nL = (nGap + 1) / 2, nR = nGap / 2;
+	if(nL > n) nL = n;
+	if(nR > n) nR = n;
+	for(int c = a + 1; c <= a + nL; ++c) memcpy(pRow + c*4, pRow + a*4, 4);
+	for(int c = b - nR; c < b; ++c) memcpy(pRow + c*4, pRow + b*4, 4);
+}
+
+int DasRender_setFill(DasRender* pThis, int nCols)
+{
+	if((nCols < 0)||(nCols > DR_FILL_MAX))
+		return daserrf(DASERR_VALUE, "Gap fill of %d columns is outside 0 to %d", nCols, DR_FILL_MAX);
+	if(nCols != pThis->nFill){
+		pThis->nFill = nCols;
+		if(pThis->nKind == DASRENDER_SPECTRO) pThis->bDirty = true;
+	}
+	return DAS_OKAY;
+}
+
+int DasRender_reframe(
+	DasRender* pThis, int nWidth, int nHeight, const char* sBeg, const char* sEnd
+){
+	if((nWidth < DR_MIN_SZ)||(nWidth > DR_MAX_SZ)||(nHeight < DR_MIN_SZ)||(nHeight > DR_MAX_SZ))
+		return daserrf(DASERR_VALUE, "Image size %d x %d is outside %d to %d", nWidth,
+			nHeight, DR_MIN_SZ, DR_MAX_SZ);
+	double rT0, rT1;
+	int nRet = _parseX(sBeg, sEnd, &rT0, &rT1);
+	if(nRet != DAS_OKAY) return nRet;
+
+	/* A new size gets new buffers, all three allocated before any old one
+	 * is let go, so a failure leaves the renderer as it was */
+	size_t uPx = (size_t)nWidth * (size_t)nHeight;
+	if((nWidth != pThis->nW)||(nHeight != pThis->nH)){
+		float*    pVal   = (float*)malloc(uPx * sizeof(float));
+		uint32_t* pCount = (uint32_t*)malloc(uPx * sizeof(uint32_t));
+		uint8_t*  pRgba  = (uint8_t*)malloc(uPx * 4);
+		if((pVal == NULL)||(pCount == NULL)||(pRgba == NULL)){
+			free(pVal); free(pCount); free(pRgba);
+			return daserrf(DASERR_VALUE, "Couldn't allocate a %d x %d image", nWidth, nHeight);
+		}
+		free(pThis->pVal); free(pThis->pCount); free(pThis->pRgba);
+		pThis->pVal = pVal; pThis->pCount = pCount; pThis->pRgba = pRgba;
+		pThis->nW = nWidth;
+		pThis->nH = nHeight;
+	}
+
+	/* An empty picture.  The RGBA too: colorize leaves it alone until a
+	 * dataset header has set the kind. */
+	for(size_t u = 0; u < uPx; ++u){
+		pThis->pVal[u] = -INFINITY;
+		pThis->pRgba[u*4] = pThis->pRgba[u*4+1] = pThis->pRgba[u*4+2] = 0;
+		pThis->pRgba[u*4+3] = 255;
+	}
+	memset(pThis->pCount, 0, uPx * sizeof(uint32_t));
+	pThis->uMaxCount = 0;
+	pThis->nMinCol = INT32_MAX;
+	pThis->nMaxCol = -1;
+
+	pThis->rT0 = rT0;
+	pThis->rT1 = rT1;
+	pThis->rPxPerUs = pThis->nW / (rT1 - rT0);
+	pThis->bHaveX = true;
+
+	/* As in a pan: the datasets belong to a stream that is gone, what they
+	 * decided stays and is locked.  A y bin's rows are worked out again
+	 * from the next stream's header, against the new height. */
+	for(int i = 0; i < pThis->nDs; ++i) _freeDs(pThis->pDs + i);
+	pThis->nDs = 0;
+	pThis->bNarrowDue = false;
+	_resetDensityStats(pThis);
+	if(pThis->nKind > DASRENDER_NONE) pThis->bLocked = true;
+
+	pThis->bDirty = true;
+	return DAS_OKAY;
+}
+
 const uint8_t* DasRender_colorize(DasRender* pThis)
 {
 	size_t uPx = (size_t)pThis->nW * pThis->nH;
@@ -1343,16 +1641,33 @@ const uint8_t* DasRender_colorize(DasRender* pThis)
 			for(size_t u = 0; u < uPx; ++u, pOut += 4){ pOut[0] = pOut[1] = pOut[2] = 0; pOut[3] = 255; }
 		}
 		else{
+			/* Row by row, the order both buffers are laid out in.  The gap
+			 * fill copies sideways along the row just written, so its stores
+			 * land in cache lines touched a moment before. */
+			static const uint8_t aBlack[4] = {0, 0, 0, 255};
+			const int nW = pThis->nW, nH = pThis->nH, nFill = pThis->nFill;
 			const float* pGrid = pThis->pVal;
 			float fMin = (float)pThis->rZMin;
 			float fScale = 255.0f / (float)(pThis->rZMax - pThis->rZMin);
-			for(size_t u = 0; u < uPx; ++u, pOut += 4){
-				float f = pGrid[u];
-				if(f == -INFINITY){ pOut[0] = pOut[1] = pOut[2] = 0; pOut[3] = 255; continue; }
-				int i = (int)((f - fMin) * fScale);
-				if(i < 0) i = 0;
-				if(i > 255) i = 255;
-				memcpy(pOut, pMap + i*4, 4);
+			for(int nRow = 0; nRow < nH; ++nRow){
+				const float* pG = pGrid + (size_t)nRow*nW;
+				uint8_t* pO = pOut + (size_t)nRow*nW*4;
+				int nPrev = -1;   /* last painted column in this row */
+				for(int c = 0; c < nW; ++c){
+					float f = pG[c];
+					if(f == -INFINITY){ memcpy(pO + c*4, aBlack, 4); continue; }
+					int i = (int)((f - fMin) * fScale);
+					if(i < 0) i = 0;
+					if(i > 255) i = 255;
+					memcpy(pO + c*4, pMap + i*4, 4);
+					if(nFill && (c - nPrev > 1)) _fillGap(pO, nPrev, c, nFill);
+					nPrev = c;
+				}
+				/* Past the last painted pixel: only the left anchor reaches */
+				if(nFill && (nPrev >= 0)){
+					int nEnd = (nPrev + nFill < nW - 1) ? nPrev + nFill : nW - 1;
+					for(int c = nPrev + 1; c <= nEnd; ++c) memcpy(pO + c*4, pO + nPrev*4, 4);
+				}
 			}
 		}
 	}
@@ -1372,6 +1687,20 @@ const uint8_t* DasRender_colorize(DasRender* pThis)
 }
 
 int DasRender_kind(const DasRender* pThis){ return pThis->nKind; }
+
+int DasRender_yGuessed(const DasRender* pThis){ return pThis->bYGuessed ? 1 : 0; }
+
+int DasRender_zGuessed(const DasRender* pThis){ return pThis->bZGuessed ? 1 : 0; }
+
+int DasRender_ySpacing(const DasRender* pThis)
+{
+	if(pThis->nKind != DASRENDER_SPECTRO) return DASRENDER_SPACING_UNKNOWN;
+	bool bWide = !pThis->bYNonPos && (pThis->rYPosMin > 0)
+		&& (pThis->rYPosMax / pThis->rYPosMin >= DR_LOG_SPAN);
+	if(pThis->bYLogSpaced || bWide) return DASRENDER_SPACING_LOG;
+	if(pThis->bYLinSpaced) return DASRENDER_SPACING_LINEAR;
+	return DASRENDER_SPACING_UNKNOWN;
+}
 
 int DasRender_dirty(const DasRender* pThis){ return pThis->bDirty ? 1 : 0; }
 

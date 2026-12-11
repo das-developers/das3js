@@ -78,6 +78,39 @@ static bool feedFile(DasRender* pRen, const char* sPath, size_t uChunk)
 	return true;
 }
 
+/* A tiny das2 stream with five linearly spaced bins, 100 to 500 Hz,
+ * and the y scale marked as given ("" for none), through a new renderer.
+ * None of the example files has linear bins, so this stands in. */
+static DasRender* paintLinear(const char* sScale)
+{
+	char sStrm[512], sPkt[512], sBuf[2048];
+	char sProp[128] = "";
+	if(sScale[0]) snprintf(sProp, sizeof(sProp), "<properties String:yScaleType=\"%s\"/>", sScale);
+	snprintf(sStrm, sizeof(sStrm), "<stream version=\"2.2\">%s</stream>\n", sProp);
+	snprintf(sPkt, sizeof(sPkt),
+		"<packet><x type=\"time24\" units=\"us2000\"/><yscan name=\"s\" type=\"ascii10\" "
+		"yUnits=\"Hz\" zUnits=\"V\" nitems=\"5\" yTags=\"100,200,300,400,500\"/></packet>\n");
+	int n = snprintf(sBuf, sizeof(sBuf), "[00]%06zu%s[01]%06zu%s", strlen(sStrm), sStrm, strlen(sPkt), sPkt);
+	for(int i = 0; i < 10; ++i)   /* ten records, a second apart */
+		n += snprintf(sBuf + n, sizeof(sBuf) - n,
+			":01:2017-01-01T00:00:%02d.000 %9.3e %9.3e %9.3e %9.3e %9.3e\n",
+			i, 1.0 + i, 2.0, 3.0, 4.0, 5.0);
+
+	DasRender* pRen = new_DasRender(WIDTH, HEIGHT);
+	DasRender_setX(pRen, "2017-01-01T00:00", "2017-01-01T00:00:10");
+	DasWasmRdr* pRdr = new_DasWasmRdr();
+	DasRender_attach(pRen, pRdr);
+	int nRet = DasWasmRdr_feed(pRdr, (const uint8_t*)sBuf, n);
+	if(nRet == 0) nRet = DasWasmRdr_end(pRdr);
+	del_DasWasmRdr(pRdr);
+	if(nRet != 0){
+		printf("ERROR: linear test stream: %s\n", daswasm_lastError());
+		del_DasRender(pRen);
+		return NULL;
+	}
+	return pRen;
+}
+
 /* A new renderer over [sBeg, sEnd) with the whole file painted */
 static DasRender* paintFile(
 	const char* sPath, const char* sBeg, const char* sEnd, size_t uChunk
@@ -121,6 +154,31 @@ static int paintedCols(const uint8_t* pRgba, int* pLast)
 	return nCols;
 }
 
+/* What a gap fill of n should make of unfilled image pA, by brute force:
+ * each black pixel searches its row both ways for the nearest lit pixel
+ * of pA within n, the left one winning a tie.  Deliberately not the
+ * renderer's run-based method, so the two check each other. */
+static void expectFill(const uint8_t* pA, uint8_t* pOut, int n)
+{
+	memcpy(pOut, pA, (size_t)WIDTH*HEIGHT*4);
+	for(int r = 0; r < HEIGHT; ++r){
+		const uint8_t* pRow = pA + (size_t)r*WIDTH*4;
+		for(int c = 0; c < WIDTH; ++c){
+			const uint8_t* p = pRow + c*4;
+			if(p[0] | p[1] | p[2]) continue;
+			for(int d = 1; d <= n; ++d){
+				int cL = c - d, cR = c + d;
+				const uint8_t* pL = (cL >= 0) ? pRow + cL*4 : NULL;
+				const uint8_t* pR = (cR < WIDTH) ? pRow + cR*4 : NULL;
+				const uint8_t* pSrc = NULL;
+				if(pL && (pL[0] | pL[1] | pL[2])) pSrc = pL;
+				else if(pR && (pR[0] | pR[1] | pR[2])) pSrc = pR;
+				if(pSrc){ memcpy(pOut + ((size_t)r*WIDTH + c)*4, pSrc, 4); break; }
+			}
+		}
+	}
+}
+
 static void writePpm(const char* sName, const uint8_t* pRgba)
 {
 	if(g_sOutDir == NULL) return;
@@ -136,11 +194,13 @@ static void writePpm(const char* sName, const uint8_t* pRgba)
 
 static void describe(const char* sName, const DasRender* pRen)
 {
-	printf("INFO: %s: kind %d, y %g to %g %s%s, color %g to %g %s%s, "
+	static const char* aSpacing[] = {"?", "linear", "log"};
+	printf("INFO: %s: kind %d, y %g to %g %s%s (bins look %s), color %g to %g %s%s, "
 		"rescales %d, skipped %d, paint %.1f ms%s%s\n", sName,
 		DasRender_kind(pRen),
 		DasRender_range(pRen, 0, 0), DasRender_range(pRen, 0, 1),
 		DasRender_units(pRen, 0), DasRender_isLog(pRen, 0) ? " log" : "",
+		aSpacing[DasRender_ySpacing(pRen)],
 		DasRender_range(pRen, 1, 0), DasRender_range(pRen, 1, 1),
 		DasRender_units(pRen, 1), DasRender_isLog(pRen, 1) ? " log" : "",
 		DasRender_rescales(pRen), DasRender_skipped(pRen), DasRender_paintMs(pRen),
@@ -196,6 +256,29 @@ int main(int argc, char** argv)
 	pRgba = DasRender_colorize(pRen);
 	CHECK(memcmp(pFirst, pRgba, (size_t)WIDTH*HEIGHT*4) == 0,
 		"survey painted in small chunks matches large chunks");
+
+	/* Gap fill: at 2.7 px per second the survey's records leave black
+	 * columns between them.  The fill must match the brute force version
+	 * exactly, and leave the painted pixels alone. */
+	CHECK(!DasRender_dirty(pRen), "clean after colorize");
+	CHECK(DasRender_setFill(pRen, 5) == 0, "fill 5");
+	CHECK(DasRender_dirty(pRen), "a fill change marks the image dirty");
+	pRgba = DasRender_colorize(pRen);
+	uint8_t* pExp = (uint8_t*)malloc((size_t)WIDTH*HEIGHT*4);
+	expectFill(pFirst, pExp, 5);
+	CHECK(memcmp(pExp, pRgba, (size_t)WIDTH*HEIGHT*4) == 0, "fill matches the brute force fill");
+	int nFilled = paintedCols(pRgba, &nLast);
+	printf("INFO: survey fill 5: %d of %d columns lit, %d unfilled\n", nFilled, WIDTH, nCols);
+	CHECK(nFilled > nCols, "fill lights more columns");
+	writePpm("survey_fill", pRgba);
+
+	/* Display only: taking the fill away restores the bars exactly */
+	CHECK(DasRender_setFill(pRen, 0) == 0, "fill 0");
+	pRgba = DasRender_colorize(pRen);
+	CHECK(memcmp(pFirst, pRgba, (size_t)WIDTH*HEIGHT*4) == 0, "fill 0 restores the unfilled image");
+	CHECK(DasRender_setFill(pRen, -1) != 0, "negative fill refused");
+	CHECK(DasRender_setFill(pRen, 65) != 0, "fill past the limit refused");
+	free(pExp);
 	free(pFirst);
 	del_DasRender(pRen);
 
@@ -206,6 +289,11 @@ int main(int argc, char** argv)
 	pRgba = DasRender_colorize(pRen);
 	nCols = paintedCols(pRgba, &nLast);
 	CHECK((nLast > WIDTH/2 - 4)&&(nLast < WIDTH/2 + 1), "no paint past the last record");
+	/* A fill reaches past the last record by its reach and no further */
+	int nLastBare = nLast;
+	DasRender_setFill(pRen, 5);
+	paintedCols(DasRender_colorize(pRen), &nLast);
+	CHECK(nLast == nLastBare + 5, "fill reaches 5 columns past the last record");
 	del_DasRender(pRen);
 
 	/* Pan: the grid moves whole columns and the time range with it, so
@@ -248,11 +336,96 @@ int main(int argc, char** argv)
 	free(pBefore);
 	del_DasRender(pRen);
 
+	/* Reframe: the zoom and resize call.  Back onto the same window and
+	 * size, a re-feed must give the very same image: the kept ranges are
+	 * the ones the first paint ended with, and spectrogram colors are
+	 * worked out from those at colorize time. */
+	pRen = paintFile(sSurvey, sSBeg, sSEnd, 997);
+	CHECK(pRen != NULL, "reframe survey read");
+	pBefore = (uint8_t*)malloc(uImg);
+	memcpy(pBefore, DasRender_colorize(pRen), uImg);
+	double rYMin = DasRender_range(pRen, 0, 0), rYMax = DasRender_range(pRen, 0, 1);
+	rZMin = DasRender_range(pRen, 1, 0); rZMax = DasRender_range(pRen, 1, 1);
+
+	CHECK(DasRender_reframe(pRen, WIDTH, HEIGHT, sSBeg, sSEnd) == 0, "reframe same window");
+	CHECK(DasRender_dirty(pRen), "reframe marks the image dirty");
+	CHECK(paintedCols(DasRender_colorize(pRen), &nLast) == 0, "reframe clears the image");
+	CHECK(feedFile(pRen, sSurvey, 4093), "reframe re-feed");
+	CHECK(memcmp(pBefore, DasRender_colorize(pRen), uImg) == 0,
+		"same window after a reframe paints the same image");
+
+	/* Zoom in 2x on the first half: records land twice as far apart, the
+	 * scales hold */
+	CHECK(DasRender_reframe(pRen, WIDTH, HEIGHT, sSBeg, "2017-01-01T00:02:30") == 0, "reframe zoom");
+	CHECK(feedFile(pRen, sSurvey, 4093), "zoom re-feed");
+	pRgba = DasRender_colorize(pRen);
+	nCols = paintedCols(pRgba, &nLast);
+	printf("INFO: zoom 2x: %d of %d columns painted, last %d\n", nCols, WIDTH, nLast);
+	CHECK(nLast >= WIDTH - 6, "zoomed data reach the right edge");   /* 5.3 px a second */
+	CHECK(nCols < WIDTH * 0.8, "zoomed in, records leave gaps");
+	CHECK(DasRender_range(pRen, 0, 0) == rYMin && DasRender_range(pRen, 0, 1) == rYMax,
+		"zoom keeps the y range");
+	CHECK(DasRender_range(pRen, 1, 0) == rZMin && DasRender_range(pRen, 1, 1) == rZMax,
+		"zoom keeps the color range");
+	writePpm("survey_zoom", pRgba);
+
+	/* A new size: half each way, the whole window again */
+	CHECK(DasRender_reframe(pRen, WIDTH/2, HEIGHT/2, sSBeg, sSEnd) == 0, "reframe resize");
+	CHECK(feedFile(pRen, sSurvey, 4093), "resize re-feed");
+	pRgba = DasRender_colorize(pRen);
+	size_t uLit = 0;
+	for(size_t u = 0; u < (size_t)(WIDTH/2)*(HEIGHT/2); ++u)
+		if(pRgba[u*4] | pRgba[u*4+1] | pRgba[u*4+2]) ++uLit;
+	printf("INFO: resize: %zu of %d pixels lit\n", uLit, (WIDTH/2)*(HEIGHT/2));
+	CHECK(uLit > (size_t)(WIDTH/2)*(HEIGHT/2) / 2, "resized picture painted");
+
+	/* Refusals change nothing */
+	CHECK(DasRender_reframe(pRen, 8, HEIGHT, sSBeg, sSEnd) != 0, "reframe too small refused");
+	CHECK(DasRender_reframe(pRen, WIDTH, HEIGHT, sSEnd, sSBeg) != 0, "reframe backwards refused");
+	CHECK(!DasRender_dirty(pRen), "a refused reframe leaves the image alone");
+	free(pBefore);
+	del_DasRender(pRen);
+
+	/* Before any data a reframe is a plain setX and resize */
+	pRen = new_DasRender(WIDTH/2, HEIGHT/2);
+	CHECK(DasRender_reframe(pRen, WIDTH, HEIGHT, sSBeg, sSEnd) == 0, "reframe a fresh renderer");
+	CHECK(feedFile(pRen, sSurvey, 4093), "fresh reframe feed");
+	CHECK(DasRender_rescales(pRen) > 0, "nothing locked: the y range still widens");
+	del_DasRender(pRen);
+
+	/* Y spacing advice: the survey is marked log and its bins agree */
+	pRen = paintFile(sSurvey, sSBeg, sSEnd, 65536);
+	CHECK(pRen != NULL, "spacing survey read");
+	CHECK(DasRender_ySpacing(pRen) == DASRENDER_SPACING_LOG, "survey bins look log");
+	CHECK(!DasRender_yGuessed(pRen) && !DasRender_zGuessed(pRen), "survey marks log itself, nothing guessed");
+	del_DasRender(pRen);
+
+	/* Linear bins: marked linear agrees, marked log is a mismatch a page
+	 * can report, and either way the axis stays as marked */
+	pRen = paintLinear("linear");
+	CHECK(pRen != NULL, "linear stream read");
+	describe("linear bins", pRen);
+	CHECK(DasRender_kind(pRen) == DASRENDER_SPECTRO, "linear stream is a spectrogram");
+	CHECK(DasRender_ySpacing(pRen) == DASRENDER_SPACING_LINEAR, "linear bins look linear");
+	CHECK(!DasRender_isLog(pRen, 0), "marked linear, drawn linear");
+	del_DasRender(pRen);
+	pRen = paintLinear("log");
+	CHECK(pRen != NULL, "log marked linear stream read");
+	CHECK(DasRender_ySpacing(pRen) == DASRENDER_SPACING_LINEAR, "linear bins marked log still look linear");
+	CHECK(DasRender_isLog(pRen, 0), "marked log, drawn log: advice never overrides");
+	del_DasRender(pRen);
+	pRen = paintLinear("");
+	CHECK(pRen != NULL, "unmarked linear stream read");
+	CHECK(!DasRender_isLog(pRen, 0) && !DasRender_yGuessed(pRen), "unmarked linear bins stay linear");
+	del_DasRender(pRen);
+
 	/* 2. Voyager peaks: spectrogram with no scaleType, so linear axes */
 	pRen = paintFile("examples/ex05_vgr_pws_sa_peaks.d2s", "2014-04-02", "2014-04-12", 4096);
 	CHECK(pRen != NULL, "voyager read");
 	describe("voyager", pRen);
 	CHECK(DasRender_kind(pRen) == DASRENDER_SPECTRO, "voyager is a spectrogram");
+	CHECK(DasRender_isLog(pRen, 0) && DasRender_yGuessed(pRen),
+		"voyager marks no y scale, its bins look log, so log");
 	pRgba = DasRender_colorize(pRen);
 	nCols = paintedCols(pRgba, &nLast);
 	printf("INFO: voyager: %d of %d columns painted\n", nCols, WIDTH);
@@ -268,9 +441,16 @@ int main(int argc, char** argv)
 	describe("cassini", pRen);
 	CHECK(DasRender_kind(pRen) == DASRENDER_SPECTRO, "cassini is a spectrogram");
 	CHECK(DasRender_rescales(pRen) > 0, "cassini late headers forced a repaint");
+	/* The first band alone is linear; the bands together span 8 decades */
+	CHECK(DasRender_ySpacing(pRen) == DASRENDER_SPACING_LOG, "cassini bands together look log");
+	/* ...so the silent stream turned log mid stream, and was repainted */
+	CHECK(DasRender_isLog(pRen, 0) && DasRender_yGuessed(pRen), "cassini turned log");
 	pRgba = DasRender_colorize(pRen);
 	nCols = paintedCols(pRgba, &nLast);
 	printf("INFO: cassini: %d of %d columns painted\n", nCols, WIDTH);
+	/* Its color is silent too, decided at that first colorize */
+	describe("cassini colored", pRen);
+	CHECK(DasRender_isLog(pRen, 1) && DasRender_zGuessed(pRen), "cassini color went log");
 	CHECK(nCols > WIDTH / 2, "cassini painted most columns");
 	writePpm("cassini", pRgba);
 	del_DasRender(pRen);
@@ -283,11 +463,20 @@ int main(int argc, char** argv)
 	CHECK(DasRender_kind(pRen) == DASRENDER_DENSITY, "waveform is a density plot");
 	CHECK(!DasRender_isLog(pRen, 0), "waveform amplitude is linear");
 	CHECK(isnan(DasRender_range(pRen, 1, 0)), "density has no color range");
+	CHECK(DasRender_ySpacing(pRen) == DASRENDER_SPACING_UNKNOWN, "density has no y bins to judge");
 	pRgba = DasRender_colorize(pRen);
 	nCols = paintedCols(pRgba, &nLast);
 	printf("INFO: waveform: %d of %d columns painted\n", nCols, WIDTH);
 	CHECK(nCols > 0, "waveform painted something");
 	writePpm("waveform", pRgba);
+	/* Density is never filled: sideways copies would look like samples */
+	uint8_t* pDens = (uint8_t*)malloc((size_t)WIDTH*HEIGHT*4);
+	memcpy(pDens, pRgba, (size_t)WIDTH*HEIGHT*4);
+	CHECK(DasRender_setFill(pRen, 5) == 0, "fill on a density plot accepted");
+	CHECK(!DasRender_dirty(pRen), "fill doesn't dirty a density image");
+	CHECK(memcmp(pDens, DasRender_colorize(pRen), (size_t)WIDTH*HEIGHT*4) == 0,
+		"fill leaves a density image alone");
+	free(pDens);
 	del_DasRender(pRen);
 
 	/* Density pan: counts move too, and the color scale follows the

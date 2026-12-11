@@ -581,6 +581,74 @@ async function popPlot()
 	return {h0, h1, share};
 }
 
+/* Zoom by Ctrl+wheel, then by a two finger pinch, as synthesized events.
+ * Each must scale the span as asked, keep the time under the cursor (or
+ * the first finger) where it was, keep the colors, and ask the server for
+ * about one sample per column.  A plain wheel in the page must be left to
+ * the page.  Geometry: QuickPlot's in-page margins, 66 px left and 14
+ * right, are needed exactly here to find the time under a pointer. */
+async function zoomPlot()
+{
+	const cv = document.querySelector('#plot .qp-canvas');
+	const color = () => document.querySelector('#plot .qp-caption').textContent.match(/color [^,;]+/)?.[0];
+	const color0 = color();
+	const box = cv.getBoundingClientRect();
+	const L = box.left + 66, W = box.width - 80;
+	const y = box.top + box.height / 3;
+	const s = window.devicePixelRatio || 1;
+	const dw = cv.width - Math.round(66 * s) - Math.round(14 * s);
+	const sleep = ms => new Promise(res => setTimeout(res, ms));
+
+	/* Checks one zoom: span ratio k, time at fraction f held, the colors,
+	 * and the resolution the request carried */
+	const check = (what, before, k, f) => {
+		const after = plot.range;
+		const s0 = before.t1 - before.t0, s1 = after.t1 - after.t0;
+		if(Math.abs(s1 / s0 - k) > 0.01) throw new Error(`${what}: span went ${(s1 / s0).toFixed(3)}, want ${k.toFixed(3)}`);
+		const drift = Math.abs((after.t0 + f * s1) - (before.t0 + f * s0)) / s0;
+		if(drift > 0.002) throw new Error(`${what}: the time under the pointer moved ${drift.toFixed(4)} of the span`);
+		if(color() !== color0) throw new Error(`${what}: the ${color0} became ${color()}`);
+		const res = new URL(plot.url, location.href).searchParams.get('resolution');
+		const want = String(Number((s1 / 1e3 / dw).toPrecision(3)));
+		if(res !== want) throw new Error(`${what}: resolution=${res} in the request, want ${want}`);
+		return s1;
+	};
+
+	/* Plain wheel in the page: not ours */
+	const plain = new WheelEvent('wheel', {clientX: L + W / 2, clientY: y, deltaY: 100, cancelable: true, bubbles: true});
+	cv.dispatchEvent(plain);
+	if(plain.defaultPrevented) throw new Error('a plain wheel in the page was taken from the page');
+
+	/* Ctrl+wheel: 231 px of wheel is exp(0.003 * -231), half the span */
+	let before = plot.range;
+	const f = 0.25;
+	cv.dispatchEvent(new WheelEvent('wheel', {clientX: L + f * W, clientY: y, deltaY: -231,
+		ctrlKey: true, cancelable: true, bubbles: true}));
+	await sleep(400);   /* the gesture settles after 250 ms */
+	let r = await plot.done;
+	if(r.state !== 'done') throw new Error(`wheel zoom ${r.state}: ${r.message}`);
+	const sWheel = check('wheel', before, Math.exp(0.003 * -231), f);
+
+	/* Pinch: fingers at 0.3 and 0.7, the second moves out to 0.9, so the
+	 * span scales by 0.4 / 0.6 about the first finger's time */
+	before = plot.range;
+	const send = (type, id, fx) => cv.dispatchEvent(new PointerEvent(type, {
+		clientX: L + fx * W, clientY: y, pointerId: id, pointerType: 'touch',
+		isPrimary: id === 11, button: 0, buttons: type === 'pointerup' ? 0 : 1, bubbles: true,
+	}));
+	send('pointerdown', 11, 0.3);
+	send('pointerdown', 12, 0.7);
+	send('pointermove', 12, 0.8);
+	send('pointermove', 12, 0.9);
+	send('pointerup', 12, 0.9);
+	send('pointerup', 11, 0.3);
+	r = await plot.done;
+	if(r.state !== 'done') throw new Error(`pinch zoom ${r.state}: ${r.message}`);
+	const sPinch = check('pinch', before, 0.4 / 0.6, 0.3);
+
+	return {sWheel, sPinch, share: litShare()};
+}
+
 /* Offline: test/catalog/local/plot.json, whose one source is the 2018
  * Voyager SA node answered by das2C's ex04 example stream.  2018 nodes
  * spell the time range coords.time.minimum, so this also covers reading
@@ -600,6 +668,13 @@ async function checkPlot()
 
 	const r = await plotExample(sel.node, 'The example day', 0.02);
 
+	/* The Voyager SA stream marks no y scale, on bins from 10 Hz to 56 kHz
+	 * in log steps: drawn log, said so in the caption, nothing flagged */
+	const warn = document.querySelector('#plot .qp-warn');
+	if(!warn.hidden) throw new Error(`Voyager SA flagged: ${warn.textContent}`);
+	const cap = document.querySelector('#plot .qp-caption').textContent;
+	if(!/log y from the bin spacing/.test(cap)) throw new Error(`Voyager SA caption: '${cap}'`);
+
 	/* The static server ignores the query and sends the whole day again,
 	 * which lands where the pan moved it: the lit share drops only by what
 	 * slid off the right edge */
@@ -608,6 +683,8 @@ async function checkPlot()
 
 	const o = await popPlot();
 	if(o.share < p.share * 0.5) throw new Error(`popped out ${(100 * o.share).toFixed(1)}% lit`);
+
+	const z = await zoomPlot();
 
 	/* Stop before the first byte: the run must say so, not fail */
 	r.draw.click();
@@ -619,7 +696,9 @@ async function checkPlot()
 	return `plot: ${kMin} read back, ${r.bytes} bytes painted as a ${r.kind}, `
 		+ `${(100 * r.share).toFixed(0)}% lit, panned ${p.moved.toFixed(2)} with `
 		+ `${(100 * p.share).toFixed(0)}% lit, popped out ${o.h0} to ${o.h1} px high `
-		+ `with ${(100 * o.share).toFixed(0)}% lit and back, Stop honored`;
+		+ `with ${(100 * o.share).toFixed(0)}% lit and back, zoomed by wheel to `
+		+ `${(z.sWheel / 3600e3).toFixed(1)} h and by pinch to ${(z.sPinch / 3600e3).toFixed(1)} h `
+		+ `with ${(100 * z.share).toFixed(0)}% lit, Stop honored`;
 }
 
 /* ************************************************************************ */
@@ -653,12 +732,21 @@ async function liveCheck()
 			node = await node.child(k.name);
 		}
 		const r = await plotExample(node, exLabel, 0.25, change);
+		/* Both live examples mark their y scale the way their bins look */
+		const warn = document.querySelector('#plot .qp-warn');
+		if(!warn.hidden) throw new Error(`${uri}: mis-marked note shown: ${warn.textContent}`);
 		/* Pan back a quarter: only that quarter is requested, and the
 		 * picture stays about as full */
 		const p = await dragPlot(0.25);
 		if(p.share < 0.25) throw new Error(`${uri}: after the pan ${(100 * p.share).toFixed(1)}% lit`);
+		/* Then zoom in, by wheel and by pinch: about a third of the span.
+		 * The floor is low on purpose: zoomed in, records spread apart and
+		 * the gap fill covers only so much. */
+		const z = await zoomPlot();
+		if(z.share < 0.10) throw new Error(`${uri}: zoomed in ${(100 * z.share).toFixed(1)}% lit`);
 		out.push(`${uri.slice(uri.indexOf('/uiowa/') + 7)}: ${r.bytes} bytes, ${(100 * r.share).toFixed(0)}% lit, `
-			+ `pan fill ${p.bytes} bytes, ${(100 * p.share).toFixed(0)}% lit`);
+			+ `pan fill ${p.bytes} bytes, ${(100 * p.share).toFixed(0)}% lit, `
+			+ `zoomed to ${(z.sPinch / 3600e3).toFixed(2)} h, ${(100 * z.share).toFixed(0)}% lit`);
 	}
 	return out.join('; ');
 }
